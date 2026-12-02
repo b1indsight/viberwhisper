@@ -67,6 +67,7 @@ pub(super) struct PendingPreview {
     pub(super) session_id: SessionId,
     pub(super) commands: mpsc::Sender<PreviewCommand>,
     phase: ConfirmationPhase,
+    error_only: bool,
 }
 
 impl PendingPreview {
@@ -75,7 +76,26 @@ impl PendingPreview {
             session_id,
             commands,
             phase: ConfirmationPhase::Ready,
+            error_only: false,
         }
+    }
+
+    pub(super) fn new_error_only(
+        session_id: SessionId,
+        commands: mpsc::Sender<PreviewCommand>,
+    ) -> Self {
+        Self {
+            session_id,
+            commands,
+            phase: ConfirmationPhase::RetryBlocked,
+            error_only: true,
+        }
+    }
+
+    /// Empty recognition failures hold no editable text, so a new recording trigger
+    /// can dismiss them instead of blocking all subsequent recordings until Esc.
+    pub(super) fn is_error_only(&self) -> bool {
+        self.error_only && !self.is_busy()
     }
 
     pub(super) fn begin(&mut self, session_id: SessionId) -> bool {
@@ -1097,6 +1117,14 @@ mod tests {
         assert!(pending.begin_cancel(SessionId(7)));
         assert!(pending.is_busy());
         assert!(!pending.begin_cancel(SessionId(7)));
+        assert!(!pending.is_error_only());
+
+        let (error_commands, _) = mpsc::channel();
+        let mut error_only = PendingPreview::new_error_only(SessionId(8), error_commands);
+        assert!(error_only.is_error_only());
+        assert!(!error_only.begin(SessionId(8)));
+        assert!(error_only.begin_cancel(SessionId(8)));
+        assert!(!error_only.is_error_only());
     }
 
     #[test]

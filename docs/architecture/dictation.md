@@ -188,8 +188,12 @@ retain original term spellings and displayed ranges with a single-use feedback h
 observations rebuilt from the final edited text and saves memory atomically. Dropping the handle,
 clearing or cancelling the preview discards the recording. The worker answers connection control
 traffic while awaiting feedback and processes the next recording only after feedback or discard.
-The connection persists across successful recordings and topics; interrupted
-or failed connections are retired without ambiguous audio replay.
+The connection persists across successful recordings and topics; idle heartbeats require a Pong
+response within 10 seconds to retire half-open sockets, and a stale reused connection that fails
+during prefix setup before any audio upload reconnects once cleanly. Completed-response validation
+or JSON-parsing errors on one live segment delete that segment's items and allow subsequent
+segments in the same recording to continue (returning partial text without learning). Interrupted
+or failed connections during upload/commit are retired without ambiguous audio replay.
 
 Short-term observations are separate from config and ordinary history.jsonl. Repeated segments
 from one recording do not count as independent support. A corrupt memory file falls back to

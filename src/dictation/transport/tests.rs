@@ -340,3 +340,56 @@ async fn recordings_reuse_connection_over_sixty_seconds_and_preserve_repetitions
     }
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn idle_retires_unresponsive_connection_when_pong_times_out() {
+    let (listener, settings) = listen().await;
+    let (done, wait) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _socket = accept_session(&listener).await;
+        // Leave the socket open without reading or answering Ping frames.
+        let _ = wait.await;
+    });
+    let mut connection = Connection::connect(&settings, None).await.unwrap();
+    let error = connection
+        .idle_with(Duration::from_millis(20), Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("pong timeout"),
+        "expected idle pong timeout, got: {error:#}"
+    );
+    let _ = done.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_survives_pong_and_detects_subsequent_close() {
+    let (listener, settings) = listen().await;
+    let server = tokio::spawn(async move {
+        let mut socket = accept_session(&listener).await;
+        match timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Message::Ping(payload) => {
+                socket.send(Message::Pong(payload)).await.unwrap();
+            }
+            other => panic!("expected idle ping, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        socket.close(None).await.unwrap();
+    });
+    let mut connection = Connection::connect(&settings, None).await.unwrap();
+    let error = connection
+        .idle_with(Duration::from_millis(20), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("closed"),
+        "expected closed after pong, got: {error:#}"
+    );
+    server.await.unwrap();
+}
