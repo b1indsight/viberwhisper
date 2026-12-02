@@ -12,7 +12,7 @@ use super::{
     feedback::{Confirmation, Transcript},
     memory::Memory,
     progress::Progress,
-    transport::Connection,
+    transport::{Connection, SegmentOutcome},
 };
 use crate::{
     audio::{
@@ -214,31 +214,76 @@ async fn worker(
         };
         let mut working_memory = memory.clone();
         let mut recording = Recording::new(Segmentation::PauseAware);
+        recording.isolate_segment_failures = true;
         recording.progress = job
             .progress
             .take()
             .map(|progress| (progress, language.clone()));
         let mut pending = None;
+        let mut reused_connection = connection.is_some();
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             _ = job.cancelled.cancelled() => Err(anyhow::anyhow!("dictation cancelled")),
             result = async {
-                if connection.is_none() { connection = Some(Connection::connect(&settings, key.as_ref().map(SecretValue::expose)).await?); }
-                let socket = connection.as_mut().unwrap();
+                if connection.is_none() {
+                    connection = Some(Connection::connect(&settings, key.as_ref().map(SecretValue::expose)).await?);
+                }
                 loop {
+                    let socket = connection.as_mut().unwrap();
                     let frame = tokio::select! {
                         frame = job.frames.recv() => frame,
-                        event = socket.receive_while_recording() => { event?; continue; }
+                        event = socket.receive_while_recording() => {
+                            if let Err(error) = event {
+                                // An idle connection that died before any audio upload can safely reconnect once.
+                                if reused_connection && recording.has_not_uploaded() {
+                                    tracing::warn!(%error, "Reused idle Realtime connection closed before upload; reconnecting");
+                                    reused_connection = false;
+                                    connection = Some(Connection::connect(&settings, key.as_ref().map(SecretValue::expose)).await?);
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            continue;
+                        }
                     };
                     let Some(frame) = frame else { break; };
-                    recording.push(socket, &mut working_memory, &frame).await?;
+                    if reused_connection && recording.has_not_uploaded() {
+                        recording
+                            .push_with_reconnect(
+                                connection.as_mut().unwrap(),
+                                &mut working_memory,
+                                &frame,
+                                &settings,
+                                key.as_ref().map(SecretValue::expose),
+                                &mut reused_connection,
+                            )
+                            .await?;
+                    } else {
+                        recording
+                            .push(connection.as_mut().unwrap(), &mut working_memory, &frame)
+                            .await?;
+                    }
                 }
-                recording.finish(socket, &mut working_memory).await
+                if reused_connection && recording.has_not_uploaded() {
+                    recording
+                        .finish_with_reconnect(
+                            connection.as_mut().unwrap(),
+                            &mut working_memory,
+                            &settings,
+                            key.as_ref().map(SecretValue::expose),
+                            &mut reused_connection,
+                        )
+                        .await
+                } else {
+                    recording
+                        .finish(connection.as_mut().unwrap(), &mut working_memory)
+                        .await
+                }
             } => result,
         };
         let result = match result {
-            Ok(()) if !job.cancelled.is_cancelled() => {
+            Ok(()) if !job.cancelled.is_cancelled() && recording.segment_errors.is_empty() => {
                 let prepared =
                     memory.prepare(std::mem::take(&mut recording.results), language.clone());
                 let (confirmation, receiver) = Confirmation::channel();
@@ -247,6 +292,26 @@ async fn worker(
                 Ok(Transcript {
                     text,
                     confirmation: Some(confirmation),
+                })
+            }
+            Ok(()) if !job.cancelled.is_cancelled() => {
+                let errors = std::mem::take(&mut recording.segment_errors);
+                let summary = errors
+                    .first()
+                    .map(|(_, error)| error.clone())
+                    .unwrap_or_else(|| "Realtime segment failed".into());
+                tracing::warn!(
+                    failed_segments = errors.len(),
+                    error = %summary,
+                    "Realtime dictation completed with segment failures"
+                );
+                *job.failure.lock().unwrap() = Some(summary);
+                Err(SessionError::PartialFailure {
+                    errors: errors
+                        .into_iter()
+                        .map(|(index, error)| (index, TranscribeError::Network(error)))
+                        .collect(),
+                    partial_text: recording.text(language.clone()),
                 })
             }
             other => {
@@ -327,6 +392,8 @@ pub(super) struct Recording {
     segmenter: Segmenter,
     segment: Vec<i16>,
     results: Vec<super::result::DictationResult>,
+    segment_errors: Vec<(usize, String)>,
+    isolate_segment_failures: bool,
     index: usize,
     evaluation: Option<(u64, Vec<super::evaluation::SegmentTrace>)>,
     stable: Option<super::memory::StablePrefix>,
@@ -355,6 +422,8 @@ impl Recording {
             segmenter: Segmenter::new(24_000, limit, mode),
             segment: Vec::new(),
             results: Vec::new(),
+            segment_errors: Vec::new(),
+            isolate_segment_failures: false,
             index: 0,
             evaluation: None,
             stable: None,
@@ -386,26 +455,74 @@ impl Recording {
             language,
         )
     }
+    fn has_not_uploaded(&self) -> bool {
+        self.index == 0 && self.segment.is_empty()
+    }
+
     pub async fn push(
         &mut self,
         connection: &mut Connection,
         memory: &mut Memory,
         frame: &WavChunk,
     ) -> Result<()> {
+        let pcm = self.decode_frame(frame)?;
+        self.push_pcm(connection, memory, &pcm, None).await
+    }
+
+    async fn push_with_reconnect(
+        &mut self,
+        connection: &mut Connection,
+        memory: &mut Memory,
+        frame: &WavChunk,
+        settings: &DictationConfig,
+        key: Option<&str>,
+        reused_connection: &mut bool,
+    ) -> Result<()> {
+        let pcm = self.decode_frame(frame)?;
+        self.push_pcm(
+            connection,
+            memory,
+            &pcm,
+            Some((settings, key, reused_connection)),
+        )
+        .await
+    }
+
+    fn decode_frame(&mut self, frame: &WavChunk) -> Result<Vec<i16>> {
         let (rate, samples) = crate::audio::decode_mono(frame)?;
         if self.resampler.is_none() {
             self.resampler = Some(PcmResampler::new(rate, 24_000)?);
         }
         let filter = self.resampler.as_mut().unwrap();
         ensure!(filter.rate() == rate, "audio rate changed during recording");
-        let pcm = filter.push(&samples, false)?;
-        self.push_pcm(connection, memory, &pcm).await
+        filter.push(&samples, false)
     }
 
     pub async fn finish(&mut self, connection: &mut Connection, memory: &mut Memory) -> Result<()> {
+        self.finish_inner(connection, memory, None).await
+    }
+
+    async fn finish_with_reconnect(
+        &mut self,
+        connection: &mut Connection,
+        memory: &mut Memory,
+        settings: &DictationConfig,
+        key: Option<&str>,
+        reused_connection: &mut bool,
+    ) -> Result<()> {
+        self.finish_inner(connection, memory, Some((settings, key, reused_connection)))
+            .await
+    }
+
+    async fn finish_inner(
+        &mut self,
+        connection: &mut Connection,
+        memory: &mut Memory,
+        reconnect: Option<(&DictationConfig, Option<&str>, &mut bool)>,
+    ) -> Result<()> {
         if let Some(mut filter) = self.resampler.take() {
             let tail = filter.push(&[], true)?;
-            self.push_pcm(connection, memory, &tail).await?;
+            self.push_pcm(connection, memory, &tail, reconnect).await?;
         }
         if let Some(cut) = self.segmenter.finish() {
             self.finish_segment(connection, memory, cut.speech).await?;
@@ -420,6 +537,7 @@ impl Recording {
         connection: &mut Connection,
         memory: &mut Memory,
         pcm: &[i16],
+        mut reconnect: Option<(&DictationConfig, Option<&str>, &mut bool)>,
     ) -> Result<()> {
         let cuts = self.segmenter.push(pcm);
         let mut start = 0;
@@ -430,10 +548,24 @@ impl Recording {
         {
             if start < end {
                 if self.segment.is_empty() {
+                    let not_uploaded = self.has_not_uploaded();
                     let stable = self.stable.get_or_insert_with(|| memory.stable_prefix());
-                    connection
-                        .begin(stable, &format!("{}-{}", self.id, self.index))
-                        .await?;
+                    let correlation = format!("{}-{}", self.id, self.index);
+                    if let Err(error) = connection.begin(stable, &correlation).await {
+                        if let Some((settings, key, reused)) = reconnect.as_mut()
+                            && **reused
+                            && not_uploaded
+                        {
+                            tracing::warn!(%error, "Reused Realtime connection failed during prefix setup; reconnecting");
+                            **reused = false;
+                            *connection = Connection::connect(settings, *key).await?;
+                            connection.begin(stable, &correlation).await?;
+                        } else {
+                            return Err(error);
+                        }
+                    } else if let Some((_, _, reused)) = reconnect.as_mut() {
+                        **reused = false;
+                    }
                 }
                 connection.append(&pcm[start..end]).await?;
                 self.segment.extend_from_slice(&pcm[start..end]);
@@ -488,10 +620,10 @@ impl Recording {
             )
             .for_segment(source_samples);
         let correlation = format!("{}-{}", self.id, self.index);
-        let result = if let Some((progress, language)) = &self.progress {
+        let outcome = if let Some((progress, language)) = &self.progress {
             let prefix = self.text(language.clone());
             connection
-                .finish_streaming(&input, &correlation, source_samples, &mut |text| {
+                .finish_streaming_checked(&input, &correlation, source_samples, &mut |text| {
                     progress.publish(crate::text::merge_texts(
                         &[prefix.clone(), text.into()],
                         language.clone(),
@@ -500,8 +632,27 @@ impl Recording {
                 .await?
         } else {
             connection
-                .finish(&input, &correlation, source_samples)
+                .finish_streaming_checked(&input, &correlation, source_samples, &mut |_| {})
                 .await?
+        };
+        let result = match outcome {
+            SegmentOutcome::Valid(result) => result,
+            SegmentOutcome::InvalidResponse(error) => {
+                if !self.isolate_segment_failures {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    index = self.index,
+                    %error,
+                    "Realtime segment response failed validation; cleaning up and continuing recording"
+                );
+                if let Some((progress, language)) = &self.progress {
+                    progress.publish(self.text(language.clone()));
+                }
+                self.segment_errors.push((self.index, error.to_string()));
+                connection.delete_segment().await?;
+                return Ok(());
+            }
         };
         // Log lengths without exposing dictation contents.
         tracing::debug!(

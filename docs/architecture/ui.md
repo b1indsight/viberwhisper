@@ -73,7 +73,9 @@ confirmation without provisional text. Dataset capture keeps its existing finali
 
 Recognition failure or convergence timeout with no usable text retains a warning-only preview;
 the empty, read-only editor and its layout space are hidden. Existing retry-blocked state rejects
-Enter but allows Esc; the worker keeps waiting until cancellation, then restores its saved destination. Its initial empty
+Enter but allows Esc; a new Hold/Toggle recording request can also dismiss an empty error-only
+preview and start the next recording once target restoration completes, without unblocking
+non-empty previews that still hold text to edit or copy. Its initial empty
 body cannot acquire delivery capability from later confirmation text, so error previews never inject,
 save history, or submit learning. Nonempty partial results remain editable with their warning;
 empty success, silence, and no-chunk results stay quiet. The integration render fixture uses the

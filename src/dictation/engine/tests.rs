@@ -712,3 +712,139 @@ async fn provisional_text_precedes_completion_but_only_validated_final_text_is_d
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn stale_reused_connection_reconnects_before_first_upload() {
+    // When an idle connection dies between recordings before any audio is uploaded,
+    // the next recording must transparently reconnect instead of failing.
+    let (listener, settings) = listen().await;
+    let server = tokio::spawn(async move {
+        let mut first = accept_session(&listener).await;
+        commit_segment(&mut first, "audio-0").await;
+        let request = expect_event(&mut first, "response.create").await;
+        complete_response(
+            &mut first,
+            &request,
+            "r-0",
+            r#"{"text":"第一次。","context":"未知语境","memory_candidates":[]}"#,
+        )
+        .await;
+        delete_segment(&mut first, "audio-0").await;
+        // Close the idle socket when the next recording tries to declare its prefix.
+        let _ = expect_event(&mut first, "conversation.item.create").await;
+        first.close(None).await.unwrap();
+
+        let mut second = accept_session(&listener).await;
+        commit_segment(&mut second, "audio-1").await;
+        let request = expect_event(&mut second, "response.create").await;
+        complete_response(
+            &mut second,
+            &request,
+            "r-1",
+            r#"{"text":"重连成功。","context":"未知语境","memory_candidates":[]}"#,
+        )
+        .await;
+        delete_segment(&mut second, "audio-1").await;
+    });
+    timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let engine = SessionOrchestrator::new_realtime(settings, None, None, None).unwrap();
+            engine.start_session(SessionId(1)).unwrap();
+            engine.on_chunk_ready(SessionId(1), speech_frame());
+            let first = engine.finish_for_delivery(SessionId(1)).unwrap();
+            assert_eq!(first.text, "第一次。");
+            drop(first);
+
+            engine.start_session(SessionId(2)).unwrap();
+            engine.on_chunk_ready(SessionId(2), speech_frame());
+            let second = engine.finish_for_delivery(SessionId(2)).unwrap();
+            assert_eq!(second.text, "重连成功。");
+            drop(second);
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_segment_response_does_not_block_subsequent_segments() {
+    // A malformed model output on an early pause-separated segment must clean up
+    // its server items and keep recognizing subsequent segments in the same recording.
+    let wav = speech_frame();
+    let (rate, speech) = crate::audio::decode_mono(&wav).unwrap();
+    let mut pcm = speech.clone();
+    pcm.extend(vec![0; rate as usize * 2]);
+    pcm.extend(speech);
+
+    let (listener, settings) = listen().await;
+    let server = tokio::spawn(async move {
+        let mut socket = accept_session(&listener).await;
+        for (index, body) in [
+            "not valid json",
+            r#"{"text":"第二段成功。","context":"工作","memory_candidates":[]}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let audio = format!("audio-{index}");
+            commit_segment(&mut socket, &audio).await;
+            let request = expect_event(&mut socket, "response.create").await;
+            complete_response(&mut socket, &request, &format!("r-{index}"), body).await;
+            delete_segment(&mut socket, &audio).await;
+        }
+        // The connection stays synchronized for the next recording too.
+        commit_segment(&mut socket, "audio-next").await;
+        let request = expect_event(&mut socket, "response.create").await;
+        complete_response(
+            &mut socket,
+            &request,
+            "r-next",
+            r#"{"text":"后续正常。","context":"未知语境","memory_candidates":[]}"#,
+        )
+        .await;
+        delete_segment(&mut socket, "audio-next").await;
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let engine =
+        SessionOrchestrator::new_realtime(settings, None, Some(path.clone()), Some("zh".into()))
+            .unwrap();
+    timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || {
+            let id = SessionId(1);
+            engine.start_session(id).unwrap();
+            for frame in pcm.chunks(rate as usize / 5) {
+                engine.on_chunk_ready(
+                    id,
+                    crate::audio::chunk::encode_i16_wav(frame, rate).unwrap(),
+                );
+            }
+            let error = engine.finish_for_delivery(id).unwrap_err();
+            let SessionError::PartialFailure {
+                errors,
+                partial_text,
+            } = error
+            else {
+                panic!("expected PartialFailure with second segment text");
+            };
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].0, 0);
+            assert_eq!(partial_text, "第二段成功。");
+            assert!(!path.exists(), "partial failure must not learn memory");
+
+            let next = SessionId(2);
+            engine.start_session(next).unwrap();
+            engine.on_chunk_ready(next, speech_frame());
+            assert_eq!(engine.finish_for_delivery(next).unwrap().text, "后续正常。");
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+}

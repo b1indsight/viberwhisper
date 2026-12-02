@@ -108,6 +108,24 @@ fn spawn_finalization_worker(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRestart {
+    Hold,
+    Toggle,
+}
+
+fn take_pending_restart_event(
+    state: &RecordingState,
+    pending_restart: &mut Option<PendingRestart>,
+    mic_gain_open: bool,
+) -> Option<SessionEvent> {
+    if matches!(state, RecordingState::Idle) && pending_restart.take().is_some() && !mic_gain_open {
+        Some(SessionEvent::StartRequested)
+    } else {
+        None
+    }
+}
+
 pub(super) struct ListenerApplication {
     machine: RecordingSessionMachine,
     recorder: AudioRecorder,
@@ -120,6 +138,7 @@ pub(super) struct ListenerApplication {
     preview: NativePreview,
     pending_preview: Option<PendingPreview>,
     streaming_preview: Option<StreamingPreview>,
+    pending_restart: Option<PendingRestart>,
 }
 
 pub(super) enum ListenerOutput {
@@ -202,6 +221,7 @@ impl ListenerApplication {
             })),
             pending_preview: None,
             streaming_preview: None,
+            pending_restart: None,
         }
     }
 
@@ -288,6 +308,29 @@ impl ListenerApplication {
                         }
                         return;
                     }
+                    if action == PlatformAction::HoldReleased
+                        && self.pending_restart == Some(PendingRestart::Hold)
+                    {
+                        self.pending_restart = None;
+                    }
+                    if !self.platform.tray.mic_gain_is_open()
+                        && self
+                            .pending_preview
+                            .as_ref()
+                            .is_some_and(PendingPreview::is_error_only)
+                        && matches!(
+                            action,
+                            PlatformAction::HoldPressed | PlatformAction::ToggleRecording
+                        )
+                    {
+                        self.pending_restart = Some(match action {
+                            PlatformAction::HoldPressed => PendingRestart::Hold,
+                            PlatformAction::ToggleRecording => PendingRestart::Toggle,
+                            _ => unreachable!(),
+                        });
+                        self.cancel_finalization();
+                        return;
+                    }
                     if (self.pending_preview.is_some()
                         || self.streaming_preview.is_some()
                             && matches!(self.machine.state(), RecordingState::Stopping { .. }))
@@ -336,6 +379,13 @@ impl ListenerApplication {
                 }
                 let event = finalization_completion_event(&mut self.finalization, session_id);
                 self.drive_session(event_loop, event);
+                if let Some(restart) = take_pending_restart_event(
+                    self.machine.state(),
+                    &mut self.pending_restart,
+                    self.platform.tray.mic_gain_is_open(),
+                ) {
+                    self.drive_session(event_loop, restart);
+                }
             }
             AppEvent::RecognitionProgress { session_id } => self.render_progress(session_id),
             AppEvent::Preview(event) => self.handle_preview_event(event_loop, event),
@@ -423,13 +473,14 @@ impl ListenerApplication {
                     let _ = commands.send(PreviewCommand::Cancel);
                     return;
                 }
-                let mut pending = PendingPreview::new(session_id, commands);
-                if !can_confirm {
-                    pending.failed(session_id, false);
+                let pending = if can_confirm {
+                    PendingPreview::new(session_id, commands)
+                } else {
                     if let Some(warning) = warning.as_deref() {
                         self.preview.show_error(warning, false);
                     }
-                }
+                    PendingPreview::new_error_only(session_id, commands)
+                };
                 self.pending_preview = Some(pending);
             }
             PreviewUpdate::DeliveryFailed {
@@ -507,6 +558,7 @@ impl ListenerApplication {
                 }
             }
             PreviewAction::Cancel if pending.begin_cancel(event.session_id) => {
+                self.pending_restart = None;
                 self.cancel_finalization();
             }
             _ => {}
@@ -557,6 +609,7 @@ impl ListenerApplication {
 
     fn drive_session(&mut self, event_loop: &ActiveEventLoop, initial_event: SessionEvent) {
         if matches!(initial_event, SessionEvent::ShutdownRequested) {
+            self.pending_restart = None;
             self.cancel_finalization();
         }
 
@@ -932,6 +985,7 @@ impl ApplicationHandler<AppEvent> for ListenerApplication {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.pending_restart = None;
         self.cancel_finalization();
         self.orchestrator.shutdown();
         if let ListenerOutput::Delivery { post_processor, .. } = &self.output {
@@ -981,9 +1035,42 @@ mod tests {
     use crate::transcriber::TranscribeError;
 
     use super::{
-        FinalizationGate, FinalizationTask, StreamingPreview, capture_transcription,
-        finalization_completion_event, spawn_finalization_worker,
+        FinalizationGate, FinalizationTask, PendingRestart, StreamingPreview,
+        capture_transcription, finalization_completion_event, spawn_finalization_worker,
+        take_pending_restart_event,
     };
+
+    #[test]
+    fn error_only_restart_waits_for_idle_and_skips_when_gain_popup_is_open() {
+        let mut pending = Some(PendingRestart::Toggle);
+        assert_eq!(
+            take_pending_restart_event(
+                &RecordingState::Stopping {
+                    session_id: SessionId(1)
+                },
+                &mut pending,
+                false
+            ),
+            None
+        );
+        assert_eq!(pending, Some(PendingRestart::Toggle));
+        assert_eq!(
+            take_pending_restart_event(&RecordingState::Idle, &mut pending, true),
+            None
+        );
+        assert_eq!(pending, None);
+
+        let mut pending = Some(PendingRestart::Hold);
+        assert_eq!(
+            take_pending_restart_event(&RecordingState::Idle, &mut pending, false),
+            Some(SessionEvent::StartRequested)
+        );
+        assert_eq!(pending, None);
+        assert_eq!(
+            take_pending_restart_event(&RecordingState::Idle, &mut pending, false),
+            None
+        );
+    }
 
     #[test]
     fn listener_progress_retracts_and_resumes_without_opening_an_initially_empty_bubble() {

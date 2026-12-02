@@ -169,7 +169,8 @@ Submission failures remain in the session for `finish_session` to report alongsi
 `apply_worker_event` owns the shared upload/completion transitions, including terminal-state
 protection. During shutdown,
 `finish_session` closes the bounded input sender and waits on the result receiver with the fixed
-convergence deadline. Timeout or abort drops session-owned chunk state immediately; a detached
+convergence deadline, exiting promptly if the shared cancellation token is triggered. Timeout,
+cancellation, or abort drops session-owned chunk state immediately; a detached
 worker can finish synchronous transcription, but starts no more requests after cancellation and
 late events cannot mutate the ended session or reach a newer session. Existing synchronous
 request/retry calls cannot be withdrawn. Desktop HTTP shares the preview's `Progress` cancellation

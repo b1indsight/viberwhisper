@@ -25,6 +25,7 @@ pub use crate::transcriber::TranscribeError;
 
 // The STT retry window is kept below this deadline so a tail chunk can normally converge on stop.
 const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -460,6 +461,7 @@ impl HttpSession {
         let worker = session.worker;
         let deadline = Instant::now() + session.config.convergence_timeout;
         let mut timed_out = false;
+        let mut cancelled = false;
         let mut pending_count = 0;
 
         loop {
@@ -467,11 +469,23 @@ impl HttpSession {
             if chunk_entries.iter().all(|entry| entry.state.is_terminal()) {
                 break;
             }
+            if session.cancelled.is_cancelled() {
+                cancelled = true;
+                break;
+            }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match result_rx.recv_timeout(remaining) {
+            let wait = remaining.min(CANCELLATION_POLL_INTERVAL);
+            match result_rx.recv_timeout(wait) {
                 Ok(event) => apply_worker_event(&mut chunk_entries, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if session.cancelled.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    if Instant::now() < deadline {
+                        continue;
+                    }
                     timed_out = true;
                     session.cancelled.cancel();
                     pending_count = chunk_entries
@@ -502,12 +516,29 @@ impl HttpSession {
             }
         }
 
-        if !timed_out {
+        if !timed_out && !cancelled {
             let _ = worker.join();
         } else {
             // Drop the handle without joining — the worker may still be mid-request.
             // It only owns the result sender, so it cannot retain or mutate `chunk_entries`.
             drop(worker);
+        }
+
+        if cancelled {
+            let errors = chunk_entries
+                .iter()
+                .filter(|entry| !entry.state.is_terminal())
+                .map(|entry| {
+                    (
+                        entry.index,
+                        TranscribeError::Network("session cancelled".to_string()),
+                    )
+                })
+                .collect();
+            return Err(SessionError::PartialFailure {
+                errors,
+                partial_text: String::new(),
+            });
         }
 
         if timed_out {
@@ -1171,6 +1202,48 @@ mod tests {
             Err(SessionRoutingError::SessionMismatch { .. })
         ));
         assert!(orch.abort_session(SessionId(1)).is_ok());
+    }
+
+    #[test]
+    fn cancel_after_stop_unblocks_http_finish_promptly() {
+        let (transcriber, calls, release) = GateTranscriber::new();
+        let orchestrator = Arc::new(make_orchestrator_with_timeout(
+            Arc::new(transcriber),
+            Duration::from_secs(5),
+        ));
+        let progress = Progress::new(|| {});
+        orchestrator
+            .start_session_with_progress(SessionId(1), Some(progress.clone()))
+            .unwrap();
+        orchestrator.on_chunk_ready(SessionId(1), test_chunk());
+        calls.recv_timeout(Duration::from_secs(2)).unwrap();
+        orchestrator.on_chunk_ready(SessionId(1), test_chunk());
+
+        let finishing = Arc::clone(&orchestrator);
+        let started = Instant::now();
+        let finished = thread::spawn(move || finishing.finish_session(SessionId(1)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while orchestrator.start_session(SessionId(2)).is_err() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        orchestrator.abort_session(SessionId(2)).unwrap();
+        progress.cancel();
+        let result = finished.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancelled HTTP finish waited for convergence timeout"
+        );
+        assert!(matches!(
+            result,
+            Err(SessionError::PartialFailure { partial_text, .. }) if partial_text.is_empty()
+        ));
+        drop(orchestrator);
+        drop(release);
+        assert!(matches!(
+            calls.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]

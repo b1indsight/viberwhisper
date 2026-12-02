@@ -42,6 +42,15 @@ enum AudioState {
 }
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
+const IDLE_PING_INTERVAL: Duration = Duration::from_secs(25);
+const IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) enum SegmentOutcome {
+    Valid(DictationResult),
+    /// The server reached `response.done`, so the socket stays synchronized and
+    /// its items can still be deleted without aborting later segments.
+    InvalidResponse(anyhow::Error),
+}
 
 pub(super) struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -185,13 +194,64 @@ impl Connection {
 
     /// Polls idle sockets so closes/expiry are noticed before a subsequent recording.
     pub async fn idle(&mut self) -> Result<()> {
+        self.idle_with(IDLE_PING_INTERVAL, IDLE_PONG_TIMEOUT).await
+    }
+
+    async fn idle_with(&mut self, ping_interval: Duration, pong_timeout: Duration) -> Result<()> {
         loop {
-            match timeout(Duration::from_secs(25), self.receive()).await {
+            match timeout(ping_interval, self.read_idle_frame()).await {
                 Ok(result) => {
                     result?;
                 }
-                Err(_) => self.socket.send(Message::Ping(Vec::new().into())).await?,
+                Err(_) => {
+                    timeout(
+                        pong_timeout,
+                        self.socket.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await
+                    .context("Realtime idle ping send timeout")??;
+                    timeout(pong_timeout, self.read_idle_frame())
+                        .await
+                        .context("Realtime idle pong timeout")??;
+                }
             }
+        }
+    }
+
+    async fn read_idle_frame(&mut self) -> Result<()> {
+        if self.pending_events.pop_front().is_some() {
+            return Ok(());
+        }
+        match self
+            .socket
+            .next()
+            .await
+            .context("Realtime connection closed")??
+        {
+            Message::Text(text) => {
+                let event: Value =
+                    serde_json::from_str(&text).context("invalid Realtime event JSON")?;
+                if event["type"] == "error" {
+                    let code: String = event["error"]["code"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .take(80)
+                        .collect();
+                    bail!(
+                        "Realtime server rejected an operation ({code}); check protocol compatibility"
+                    );
+                }
+                Ok(())
+            }
+            Message::Close(_) => bail!("Realtime connection closed"),
+            Message::Ping(_) => {
+                self.socket.flush().await?;
+                Ok(())
+            }
+            Message::Pong(_) => Ok(()),
+            _ => bail!("unsupported Realtime binary event"),
         }
     }
 
@@ -414,25 +474,33 @@ impl Connection {
 
     /// Return a validated response independently of item cleanup (see `delete_segment`).
     /// Model input is the accepted prefix, duration-filtered history, then this segment's audio.
+    #[cfg(test)]
     pub async fn finish(
         &mut self,
         input: &PromptInput,
         correlation: &str,
         source_samples: usize,
     ) -> Result<DictationResult> {
-        self.finish_streaming(input, correlation, source_samples, &mut |_| {})
-            .await
+        match self
+            .finish_streaming_checked(input, correlation, source_samples, &mut |_| {})
+            .await?
+        {
+            SegmentOutcome::Valid(result) => Ok(result),
+            SegmentOutcome::InvalidResponse(error) => Err(error),
+        }
     }
 
     /// Provisional decoded body text may differ from the authoritative completion.
     /// The observer cannot make a response deliverable before final validation.
-    pub async fn finish_streaming(
+    /// Distinguishes completed-response validation errors from transport desync so live
+    /// multi-segment recordings can clean up and keep recognizing later segments.
+    pub async fn finish_streaming_checked(
         &mut self,
         input: &PromptInput,
         correlation: &str,
         source_samples: usize,
         notify: &mut (dyn FnMut(&str) + Send),
-    ) -> Result<DictationResult> {
+    ) -> Result<SegmentOutcome> {
         timeout(
             RESPONSE_TIMEOUT,
             self.finish_inner(input, correlation, source_samples, notify),
@@ -447,7 +515,7 @@ impl Connection {
         correlation: &str,
         source_samples: usize,
         notify: &mut (dyn FnMut(&str) + Send),
-    ) -> Result<DictationResult> {
+    ) -> Result<SegmentOutcome> {
         let segment = self
             .segment
             .as_mut()
@@ -600,35 +668,41 @@ impl Connection {
                             && response_id.as_deref() == event["response"]["id"].as_str(),
                         "unexpected Realtime completion"
                     );
-                    ensure!(
-                        event["response"]["status"] == "completed",
-                        "Realtime response failed, cancelled or truncated"
-                    );
-                    let output = event["response"]["output"]
-                        .as_array()
-                        .context("missing response output")?;
-                    ensure!(output.len() == 1, "expected one dictation output");
-                    let content = output[0]["content"]
-                        .as_array()
-                        .context("missing output content")?;
-                    ensure!(
-                        content.len() == 1 && content[0]["type"] == "output_text",
-                        "expected one text part"
-                    );
-                    let text = content[0]["text"]
-                        .as_str()
-                        .context("missing completed text")?;
-                    ensure!(
-                        done_text.as_deref() == Some(text),
-                        "Realtime completion/text mismatch"
-                    );
                     self.response_id = None;
-                    break text.to_owned();
+                    let validated = (|| -> Result<DictationResult> {
+                        ensure!(
+                            event["response"]["status"] == "completed",
+                            "Realtime response failed, cancelled or truncated"
+                        );
+                        let output = event["response"]["output"]
+                            .as_array()
+                            .context("missing response output")?;
+                        ensure!(output.len() == 1, "expected one dictation output");
+                        let content = output[0]["content"]
+                            .as_array()
+                            .context("missing output content")?;
+                        ensure!(
+                            content.len() == 1 && content[0]["type"] == "output_text",
+                            "expected one text part"
+                        );
+                        let text = content[0]["text"]
+                            .as_str()
+                            .context("missing completed text")?;
+                        ensure!(
+                            done_text.as_deref() == Some(text),
+                            "Realtime completion/text mismatch"
+                        );
+                        DictationResult::parse(text)
+                    })();
+                    break match validated {
+                        Ok(result) => SegmentOutcome::Valid(result),
+                        Err(error) => SegmentOutcome::InvalidResponse(error),
+                    };
                 }
                 _ => {}
             }
         };
-        DictationResult::parse(&complete)
+        Ok(complete)
     }
 }
 
