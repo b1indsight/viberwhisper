@@ -1138,6 +1138,8 @@ mod tests {
         drop(release);
         submitter.join().unwrap();
         submission.expect("enqueueing blocked on a full worker queue");
+        // The listener turns recording_error into an automatic stop request.
+        assert_eq!(orch.recording_error(SessionId(1)), None);
         match orch.finish_session(SessionId(1)) {
             Err(SessionError::PartialFailure {
                 errors,

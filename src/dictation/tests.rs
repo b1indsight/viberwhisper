@@ -15,6 +15,42 @@ fn response(text: &str) -> String {
 }
 
 #[test]
+fn realtime_recovers_only_single_labelled_plain_text_lines() {
+    let wire = "text: 怎么说呢？";
+    let result = DictationResult::parse(wire).unwrap();
+    assert_eq!(result.text, "怎么说呢？");
+    assert_eq!(result.raw, json!({"text": "怎么说呢？"}));
+    assert!(result.context.is_none());
+    assert!(result.memory_candidates.is_empty());
+    assert!(!result.metadata_valid);
+    assert!(DictationResult::parse_transcript(wire).is_err());
+    assert_eq!(
+        DictationResult::parse(" text:时间 12:30。\r\n")
+            .unwrap()
+            .text,
+        "时间 12:30。"
+    );
+    for invalid in [
+        "怎么说呢？",
+        "prefix text: no",
+        "text:   ",
+        "text: ok\ncontext: work",
+        "text: ok, context: work",
+        "text: ok memory_candidates: Alice",
+        "text: ok\u{2028}more",
+        "text: bad\0text",
+        r#"text: {"text":"nested"}"#,
+        r#"text: "ok", "context":"work""#,
+        r#"{"text": bad}"#,
+    ] {
+        assert!(DictationResult::parse(invalid).is_err(), "{invalid:?}");
+    }
+    assert!(DictationResult::parse(&format!("text: {}", "x".repeat(16_384))).is_ok());
+    assert!(DictationResult::parse(&format!("text: {}", "x".repeat(16_385))).is_err());
+    assert!(DictationResult::parse(&format!("text: ok{}", " ".repeat(65_536))).is_err());
+}
+
+#[test]
 fn string_metadata_preserves_repeated_names_in_source_order() {
     // The simplified protocol must keep every supplied mention, not deduplicate a name.
     let wire = json!({

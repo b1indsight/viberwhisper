@@ -348,6 +348,9 @@ impl AudioRecorder {
 
         let mut active = ActiveRecording::new(session_id, sample_rate, self.chunk_mode)?;
 
+        let report_stream_error = move |err: cpal::StreamError| {
+            error!(session_id = session_id.0, error = %err, "Stream error");
+        };
         let stream = match sample_format {
             cpal::SampleFormat::I16 => {
                 let mut callback = active.input_callback::<i16>(
@@ -359,7 +362,7 @@ impl AudioRecorder {
                 device.build_input_stream(
                     &config.into(),
                     move |data: &[i16], _: &cpal::InputCallbackInfo| callback(data),
-                    move |err| error!(error = %err, "Stream error"),
+                    report_stream_error,
                     None,
                 )
             }
@@ -373,7 +376,7 @@ impl AudioRecorder {
                 device.build_input_stream(
                     &config.into(),
                     move |data: &[f32], _: &cpal::InputCallbackInfo| callback(data),
-                    move |err| error!(error = %err, "Stream error"),
+                    report_stream_error,
                     None,
                 )
             }

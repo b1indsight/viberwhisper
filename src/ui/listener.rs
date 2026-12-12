@@ -22,7 +22,15 @@ fn platform_session_event(action: PlatformAction, state: &RecordingState) -> Opt
         PlatformAction::HoldPressed if matches!(state, RecordingState::Idle) => {
             Some(SessionEvent::StartRequested)
         }
-        PlatformAction::HoldReleased if matches!(state, RecordingState::Recording { .. }) => {
+        PlatformAction::HoldReleased => {
+            let RecordingState::Recording { session_id } = state else {
+                return None;
+            };
+            info!(
+                session_id = session_id.0,
+                reason = "hold_released",
+                "Recording stop requested"
+            );
             Some(SessionEvent::StopRequested)
         }
         PlatformAction::ToggleRecording => toggle_session_event(state),
@@ -34,7 +42,14 @@ fn platform_session_event(action: PlatformAction, state: &RecordingState) -> Opt
 fn toggle_session_event(state: &RecordingState) -> Option<SessionEvent> {
     match state {
         RecordingState::Idle => Some(SessionEvent::StartRequested),
-        RecordingState::Recording { .. } => Some(SessionEvent::StopRequested),
+        RecordingState::Recording { session_id } => {
+            info!(
+                session_id = session_id.0,
+                reason = "toggle",
+                "Recording stop requested"
+            );
+            Some(SessionEvent::StopRequested)
+        }
         _ => None,
     }
 }
@@ -162,6 +177,29 @@ mod tests {
     use crate::core::recording_session::{RecordingState, SessionEvent};
     use crate::platform::PlatformAction;
     use crate::session::SessionId;
+
+    #[test]
+    fn hold_release_can_stop_a_toggle_recording() {
+        use crate::core::recording_session::RecordingSessionMachine;
+
+        let mut machine = RecordingSessionMachine::new();
+        let start =
+            platform_session_event(PlatformAction::ToggleRecording, machine.state()).unwrap();
+        machine.handle(start);
+        let RecordingState::Starting { session_id } = *machine.state() else {
+            panic!("toggle did not start recording");
+        };
+        machine.handle(SessionEvent::SessionStarted { session_id });
+        // The press is ignored, but the matching release still requests stop.
+        assert_eq!(
+            platform_session_event(PlatformAction::HoldPressed, machine.state()),
+            None
+        );
+        let release =
+            platform_session_event(PlatformAction::HoldReleased, machine.state()).unwrap();
+        machine.handle(release);
+        assert_eq!(*machine.state(), RecordingState::Stopping { session_id });
+    }
 
     #[test]
     fn platform_actions_are_state_aware() {

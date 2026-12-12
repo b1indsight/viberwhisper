@@ -771,8 +771,15 @@ async fn stale_reused_connection_reconnects_before_first_upload() {
 
 #[tokio::test]
 async fn malformed_segment_response_does_not_block_subsequent_segments() {
-    // A malformed model output on an early pause-separated segment must clean up
-    // its server items and keep recognizing subsequent segments in the same recording.
+    check_first_segment("not valid json", None).await;
+}
+
+#[tokio::test]
+async fn labelled_text_survives_into_the_next_segment() {
+    check_first_segment("text: 怎么说呢？", Some("怎么说呢？第二段成功。")).await;
+}
+
+async fn check_first_segment(first: &'static str, expected: Option<&'static str>) {
     let wav = speech_frame();
     let (rate, speech) = crate::audio::decode_mono(&wav).unwrap();
     let mut pcm = speech.clone();
@@ -783,7 +790,7 @@ async fn malformed_segment_response_does_not_block_subsequent_segments() {
     let server = tokio::spawn(async move {
         let mut socket = accept_session(&listener).await;
         for (index, body) in [
-            "not valid json",
+            first,
             r#"{"text":"第二段成功。","context":"工作","memory_candidates":[]}"#,
         ]
         .into_iter()
@@ -824,18 +831,22 @@ async fn malformed_segment_response_does_not_block_subsequent_segments() {
                     crate::audio::chunk::encode_i16_wav(frame, rate).unwrap(),
                 );
             }
-            let error = engine.finish_for_delivery(id).unwrap_err();
-            let SessionError::PartialFailure {
-                errors,
-                partial_text,
-            } = error
-            else {
-                panic!("expected PartialFailure with second segment text");
-            };
-            assert_eq!(errors.len(), 1);
-            assert_eq!(errors[0].0, 0);
-            assert_eq!(partial_text, "第二段成功。");
-            assert!(!path.exists(), "partial failure must not learn memory");
+            let result = engine.finish_for_delivery(id);
+            if let Some(expected) = expected {
+                assert_eq!(result.unwrap().text, expected);
+            } else {
+                let SessionError::PartialFailure {
+                    errors,
+                    partial_text,
+                } = result.unwrap_err()
+                else {
+                    panic!("expected PartialFailure with second segment text");
+                };
+                assert_eq!(errors.len(), 1);
+                assert_eq!(errors[0].0, 0);
+                assert_eq!(partial_text, "第二段成功。");
+                assert!(!path.exists(), "partial failure must not learn memory");
+            }
 
             let next = SessionId(2);
             engine.start_session(next).unwrap();
