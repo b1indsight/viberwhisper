@@ -33,8 +33,35 @@ impl DictationResult {
     /// Validate a Realtime segment within its JSON and UTF-8 text budgets.
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() <= 64 * 1024, "dictation response is too large");
-        let result = Self::parse_transcript(text)?;
+        // Some Realtime models return a single labelled line instead of an object.
+        // Never salvage a malformed object or infer metadata from the line.
+        let labelled = text.trim().strip_prefix("text:");
+        let result = if let Some(body) = labelled {
+            let body = body.trim_matches([' ', '\u{3000}']);
+            ensure!(
+                !body.trim().is_empty()
+                    && !body.starts_with('"')
+                    && !body.contains("context:")
+                    && !body.contains("memory_candidates:")
+                    && !body.contains(['{', '}', '[', ']', '\u{2028}', '\u{2029}'])
+                    && !body.contains("```")
+                    && !body.chars().any(char::is_control),
+                "invalid labelled dictation text"
+            );
+            Self {
+                text: body.to_owned(),
+                context: None,
+                memory_candidates: Vec::new(),
+                metadata_valid: false,
+                raw: serde_json::json!({ "text": body }),
+            }
+        } else {
+            Self::parse_transcript(text)?
+        };
         ensure!(result.text.len() <= 16_384, "dictation text is too long");
+        if labelled.is_some() {
+            tracing::warn!("Recovered Realtime transcript from a text: line");
+        }
         Ok(result)
     }
 

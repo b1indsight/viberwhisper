@@ -236,6 +236,13 @@ results and HTTP cleanup ignore any output after that object, including a second
 first object's text and metadata participate in delivery and learning. A complete outer Markdown
 fence is accepted when its opening line is three backticks, optionally followed by lowercase
 `json`, and its closing line is three backticks. LF and CRLF line endings are supported.
+Realtime also accepts an unfenced single line such as `text: 怎么说呢？` at final completion.
+The exact lowercase `text:` prefix is removed. The fallback rejects empty bodies, control
+characters, additional lines, braces, brackets, code fences, leading double quotes and
+`context:` or `memory_candidates:` labels. It logs a warning without the body and records
+a text-only object with invalid metadata and no candidates. The normal byte limits and
+response correlation checks still apply. HTTP cleanup retains its JSON parser.
+
 Leading prose, other fence languages, missing closing
 fences, malformed or incomplete objects, unknown fields and invalid required text still fail
 validation. Realtime's 64 KiB input limit includes the fence and ignored suffix, and its 16 KiB
