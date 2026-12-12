@@ -125,6 +125,16 @@ distribution filenames are:
 - `ViberWhisper-v<version>-windows-x86_64-diagnostic.msi`
 - `ViberWhisper-v<version>-windows-x86_64-diagnostic.zip`
 
+On macOS, verify the extracted bundle before using it for testing:
+
+```bash
+python3 scripts/verify-macos-logging.py /path/to/ViberWhisper.app diagnostic
+```
+
+The check runs the bundled executable with `--help` and a temporary home directory,
+then looks for a DEBUG record in the local JSONL log. Use `ordinary` instead of
+`diagnostic` to verify that a standard bundle creates no diagnostic logs.
+
 These are test distributions, not GitHub Releases. App/executable names and installation identity
 stay unchanged; in particular, Windows diagnostic and ordinary installers are not promised to
 coexist. Return to an ordinary package when testing is complete.
