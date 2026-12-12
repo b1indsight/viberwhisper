@@ -179,6 +179,29 @@ mod tests {
     use crate::session::SessionId;
 
     #[test]
+    fn hold_release_can_stop_a_toggle_recording() {
+        use crate::core::recording_session::RecordingSessionMachine;
+
+        let mut machine = RecordingSessionMachine::new();
+        let start =
+            platform_session_event(PlatformAction::ToggleRecording, machine.state()).unwrap();
+        machine.handle(start);
+        let RecordingState::Starting { session_id } = *machine.state() else {
+            panic!("toggle did not start recording");
+        };
+        machine.handle(SessionEvent::SessionStarted { session_id });
+        // The press is ignored, but the matching release still requests stop.
+        assert_eq!(
+            platform_session_event(PlatformAction::HoldPressed, machine.state()),
+            None
+        );
+        let release =
+            platform_session_event(PlatformAction::HoldReleased, machine.state()).unwrap();
+        machine.handle(release);
+        assert_eq!(*machine.state(), RecordingState::Stopping { session_id });
+    }
+
+    #[test]
     fn platform_actions_are_state_aware() {
         let idle = RecordingState::Idle;
         let recording = RecordingState::Recording {
