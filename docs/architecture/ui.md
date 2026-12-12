@@ -1,5 +1,7 @@
 # Desktop UI Architecture
 
+See [When transcription stops](transcription-stops.md) for recording, recognition and delivery failures.
+
 ## Purpose
 
 `ui` owns the desktop listener and setup interaction. `core` owns process entry points, CLI

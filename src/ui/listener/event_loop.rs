@@ -531,6 +531,10 @@ impl ListenerApplication {
                 .as_ref()
                 .is_some_and(|stream| stream.session_id == event.session_id)
         {
+            info!(
+                session_id = event.session_id.0,
+                "Recognition cancelled from streaming preview"
+            );
             self.cancel_finalization();
             self.drive_session(
                 event_loop,
@@ -558,6 +562,7 @@ impl ListenerApplication {
                 }
             }
             PreviewAction::Cancel if pending.begin_cancel(event.session_id) => {
+                info!(session_id = event.session_id.0, "Final preview dismissed");
                 self.pending_restart = None;
                 self.cancel_finalization();
             }
@@ -590,7 +595,7 @@ impl ListenerApplication {
                     .fail_session(session_id, "Recorder backlog exceeded its capacity");
             }
             if let Some(error) = self.orchestrator.recording_error(session_id) {
-                error!(%error, "Stopping failed recording");
+                error!(session_id = session_id.0, %error, "Stopping failed recording");
                 self.drive_session(event_loop, SessionEvent::StopRequested);
                 return;
             }

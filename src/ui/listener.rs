@@ -22,7 +22,15 @@ fn platform_session_event(action: PlatformAction, state: &RecordingState) -> Opt
         PlatformAction::HoldPressed if matches!(state, RecordingState::Idle) => {
             Some(SessionEvent::StartRequested)
         }
-        PlatformAction::HoldReleased if matches!(state, RecordingState::Recording { .. }) => {
+        PlatformAction::HoldReleased => {
+            let RecordingState::Recording { session_id } = state else {
+                return None;
+            };
+            info!(
+                session_id = session_id.0,
+                reason = "hold_released",
+                "Recording stop requested"
+            );
             Some(SessionEvent::StopRequested)
         }
         PlatformAction::ToggleRecording => toggle_session_event(state),
@@ -34,7 +42,14 @@ fn platform_session_event(action: PlatformAction, state: &RecordingState) -> Opt
 fn toggle_session_event(state: &RecordingState) -> Option<SessionEvent> {
     match state {
         RecordingState::Idle => Some(SessionEvent::StartRequested),
-        RecordingState::Recording { .. } => Some(SessionEvent::StopRequested),
+        RecordingState::Recording { session_id } => {
+            info!(
+                session_id = session_id.0,
+                reason = "toggle",
+                "Recording stop requested"
+            );
+            Some(SessionEvent::StopRequested)
+        }
         _ => None,
     }
 }
