@@ -241,10 +241,19 @@ The exact lowercase `text:` prefix is removed. The fallback rejects empty bodies
 characters, additional lines, braces, brackets, code fences, leading double quotes and
 `context:` or `memory_candidates:` labels. It logs a warning without the body and records
 a text-only object with invalid metadata and no candidates. The normal byte limits and
-response correlation checks still apply. HTTP cleanup retains its JSON parser.
+response correlation checks still apply. HTTP cleanup does not accept labelled lines.
 
-Leading prose, other fence languages, missing closing
-fences, malformed or incomplete objects, unknown fields and invalid required text still fail
+Realtime and HTTP cleanup share a model-output parser. It tries serde_json first.
+On syntax errors it escapes raw control characters and literal backslashes introducing
+invalid escapes inside double-quoted strings. Valid escapes keep their JSON meaning.
+If input ends before the object closes, the parser can recover a complete text string
+by closing the object or dropping a final incomplete context or memory_candidates field.
+This recovery discards all metadata to prevent learning from a partial response.
+An unfinished text string still fails final validation, even if the streaming preview
+already showed some words. Realtime also accepts a single leading BOM within its byte budget.
+
+Leading prose, single quotes, unquoted keys, trailing commas before a closing brace,
+arrays, unsupported or unclosed fences, unknown fields and invalid required text still fail
 validation. Realtime's 64 KiB input limit includes the fence and ignored suffix, and its 16 KiB
 text limit is unchanged. Raw model output remains in diagnostic logs; accepting a fence does not
 make the original response strict JSON or establish that its context or candidates are correct.

@@ -775,6 +775,15 @@ async fn malformed_segment_response_does_not_block_subsequent_segments() {
 }
 
 #[tokio::test]
+async fn repaired_json_survives_into_the_next_segment() {
+    check_first_segment(
+        r#"{"text":"第一段修复。","context":"事件"#,
+        Some("第一段修复。第二段成功。"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn labelled_text_survives_into_the_next_segment() {
     check_first_segment("text: 怎么说呢？", Some("怎么说呢？第二段成功。")).await;
 }

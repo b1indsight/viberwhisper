@@ -106,6 +106,89 @@ fn complete_first_object_accepts_json_fences_and_ignores_trailing_noise() {
 }
 
 #[test]
+fn model_json_repair_preserves_literal_backslashes_and_control_characters() {
+    for (wire, expected) in [
+        (
+            r#"{"text":"请打开 C:\Users\Alice\docs"} trailing"#,
+            r"请打开 C:\Users\Alice\docs",
+        ),
+        (
+            r#"{"text":"\u12x4 \u4e2d \d+ \文 \"引号\" \\ \/"}"#,
+            r#"\u12x4 中 \d+ \文 "引号" \ /"#,
+        ),
+        (
+            "{\"text\":\"行一\r\n行二\t\u{1f}\"}",
+            "行一\r\n行二\t\u{1f}",
+        ),
+        (r#"{"text":"\q\n\t\uD83D\uDE00"}"#, "\\q\n\t😀"),
+    ] {
+        for parse in [DictationResult::parse, DictationResult::parse_transcript] {
+            assert_eq!(parse(wire).unwrap().text, expected, "{wire:?}");
+        }
+    }
+    assert!(DictationResult::parse("{\"text\":\"bad\0text\"}").is_err());
+    assert!(DictationResult::parse(r#"{"text":"\q","extra":true}"#).is_err());
+}
+
+#[test]
+fn only_complete_text_survives_truncated_model_objects() {
+    for wire in [
+        r#"{"text":"完成, [1]""#,
+        r#"{"text":"完成, [1]", "context":"事件"#,
+        r#"{"text":"完成, [1]", "context":"事件", "memory_candidates":["a","b"#,
+        r#"{"text":"完成, [1]", "context":"事件", "memory_candidates":[] "#,
+    ] {
+        for parse in [DictationResult::parse, DictationResult::parse_transcript] {
+            let result = parse(wire).unwrap();
+            assert_eq!(result.text, "完成, [1]");
+            assert!(result.context.is_none());
+            assert!(result.memory_candidates.is_empty());
+            assert!(!result.metadata_valid);
+        }
+    }
+    for wire in [
+        r#"{"text":"unfinished, \"context\":\""#,
+        r#"{"text":"ok", "extra":"unfinished"#,
+        r#"{"text":"ok", "context":bad}"#,
+        "{text:'ok'}",
+        r#"{"text":"ok" /* comment */}"#,
+    ] {
+        assert!(DictationResult::parse(wire).is_err(), "{wire}");
+    }
+}
+
+#[test]
+fn realtime_accepts_one_leading_bom_and_preserves_transcript_contents() {
+    let wire = "\u{feff}{\"text\":\"这些event\",\"context\":\"事件\",\"memory_candidates\":[]}";
+    let result = DictationResult::parse(wire).unwrap();
+    assert_eq!(result.text, "这些event");
+    assert_eq!(result.context.as_deref(), Some("事件"));
+    assert!(result.metadata_valid);
+    assert_eq!(
+        DictationResult::parse(&response("a\u{feff}b"))
+            .unwrap()
+            .text,
+        "a\u{feff}b"
+    );
+    assert!(DictationResult::parse(&format!("\u{feff}{wire}")).is_err());
+    let padded = format!("{wire}{}", " ".repeat(64 * 1024 - wire.len()));
+    assert!(DictationResult::parse(&padded).is_ok());
+    assert!(DictationResult::parse(&(padded + " ")).is_err());
+}
+
+#[test]
+fn empty_and_unstructured_outputs_have_distinct_errors_without_transcript_content() {
+    assert_eq!(
+        DictationResult::parse(" \n").unwrap_err().to_string(),
+        "empty dictation output"
+    );
+    assert_eq!(
+        DictationResult::parse("这些event").unwrap_err().to_string(),
+        "dictation output does not start with a JSON object"
+    );
+}
+
+#[test]
 fn realtime_results_keep_segment_text_and_json_limits() {
     // Aggregate HTTP cleanup must not relax the bounds used for Realtime segments.
     for length in [16_384, 16_385] {

@@ -33,8 +33,11 @@ impl DictationResult {
     /// Validate a Realtime segment within its JSON and UTF-8 text budgets.
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() <= 64 * 1024, "dictation response is too large");
+        // Count a leading byte-order mark against the wire budget, then remove it
+        // only at the response boundary. Preserve any such character inside text.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // Some Realtime models return a single labelled line instead of an object.
-        // Never salvage a malformed object or infer metadata from the line.
+        // Do not infer metadata from the labelled line.
         let labelled = text.trim().strip_prefix("text:");
         let result = if let Some(body) = labelled {
             let body = body.trim_matches([' ', '\u{3000}']);
@@ -65,8 +68,8 @@ impl DictationResult {
         Ok(result)
     }
 
-    /// Validate the first complete JSON object, optionally wrapped in a closed JSON code fence.
-    /// Trailing output inside the wrapper is ignored; the object and required text must be valid.
+    /// Validate the first model object after optional syntax repair.
+    /// A complete JSON object takes precedence over any trailing output.
     /// Realtime segment budgets are applied by `parse`, not here.
     pub fn parse_transcript(text: &str) -> Result<Self> {
         #[derive(Deserialize)]
@@ -78,25 +81,7 @@ impl DictationResult {
             #[serde(default)]
             memory_candidates: Value,
         }
-        let text = text.trim_matches([' ', '\t', '\r', '\n']);
-        let text = if text.starts_with("```") {
-            let (opening, body) = text
-                .split_once('\n')
-                .context("incomplete JSON code fence")?;
-            ensure!(
-                matches!(opening.trim_end_matches('\r'), "```json" | "```"),
-                "unsupported JSON code fence"
-            );
-            let (body, closing) = body.rsplit_once('\n').context("unclosed JSON code fence")?;
-            ensure!(closing == "```", "unclosed JSON code fence");
-            body
-        } else {
-            text
-        };
-        // Decode the leading object once; trailing noise cannot replace text or metadata.
-        let raw = Value::Object(serde_json::Map::deserialize(
-            &mut serde_json::Deserializer::from_str(text),
-        )?);
+        let raw = parse_model_object(text)?;
         let wire: Wire = serde_json::from_value(raw.clone())?;
         ensure!(!wire.text.contains('\0'), "invalid text");
         let context = wire
@@ -129,6 +114,106 @@ impl DictationResult {
             raw,
         })
     }
+}
+
+/// Keep the first valid object unchanged, including when followed by model chatter.
+/// Repair syntax only. Schema errors must never trigger a second interpretation.
+fn parse_model_object(text: &str) -> Result<Value> {
+    let text = text.trim_matches([' ', '\t', '\r', '\n']);
+    ensure!(!text.is_empty(), "empty dictation output");
+    let text = if text.starts_with("```") {
+        let (opening, body) = text
+            .split_once('\n')
+            .context("incomplete JSON code fence")?;
+        ensure!(
+            matches!(opening.trim_end_matches('\r'), "```json" | "```"),
+            "unsupported JSON code fence"
+        );
+        let (body, closing) = body.rsplit_once('\n').context("unclosed JSON code fence")?;
+        ensure!(closing == "```", "unclosed JSON code fence");
+        body
+    } else {
+        text
+    };
+    let text = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    ensure!(!text.is_empty(), "empty dictation output");
+    ensure!(
+        text.starts_with('{'),
+        "dictation output does not start with a JSON object"
+    );
+    let decode = |input: &str| {
+        serde_json::Map::deserialize(&mut serde_json::Deserializer::from_str(input))
+            .map(Value::Object)
+    };
+    if let Ok(object) = decode(text) {
+        return Ok(object);
+    }
+
+    let (mut escaped, last_field) = repair_string_escapes(text);
+    match decode(&escaped) {
+        Ok(object) => Ok(object),
+        Err(error) if error.is_eof() => {
+            // Streaming previews may show partial words. Final delivery requires
+            // a closed text string. Only discard a truncated optional field.
+            if let Some(comma) = last_field {
+                let tail = escaped[comma + 1..].trim_start();
+                if tail.is_empty()
+                    || tail.starts_with("\"context\"")
+                    || tail.starts_with("\"memory_candidates\"")
+                {
+                    escaped.truncate(comma);
+                }
+            }
+            escaped.push('}');
+            let mut object = serde_json::from_str::<serde_json::Map<String, Value>>(&escaped)?;
+            // Leave unknown keys for Wire to reject. Never learn from a partial response.
+            object.remove("context");
+            object.remove("memory_candidates");
+            Ok(Value::Object(object))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Escape invalid backslashes and raw controls, tracking the last top-level
+/// field boundary for EOF recovery without interpreting punctuation in strings.
+fn repair_string_escapes(input: &str) -> (String, Option<usize>) {
+    use std::fmt::Write;
+
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    let mut quoted = false;
+    let mut depth = 0usize;
+    let mut last_field = None;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '{' | '[' if !quoted => depth += 1,
+            '}' | ']' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 1 => last_field = Some(output.len()),
+            '\\' if quoted => {
+                let rest = chars.as_str();
+                let valid_unicode = rest
+                    .strip_prefix('u')
+                    .and_then(|hex| hex.as_bytes().get(..4))
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+                output.push('\\');
+                if valid_unicode || rest.starts_with(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']) {
+                    output.push(chars.next().unwrap());
+                } else {
+                    output.push('\\');
+                }
+                continue;
+            }
+            '\0'..='\u{1f}' if quoted => {
+                write!(output, "\\u{:04x}", ch as u32).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        output.push(ch);
+    }
+    (output, last_field)
 }
 
 /// Locate all mentions of a supplied name, or none when its occurrence count is ambiguous.
