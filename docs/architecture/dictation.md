@@ -244,8 +244,12 @@ a text-only object with invalid metadata and no candidates. The normal byte limi
 response correlation checks still apply. HTTP cleanup does not accept labelled lines.
 
 Realtime and HTTP cleanup share a model-output parser. It skips a prose introduction
-before a bare object or a supported fence. It tries serde_json first and uses jsonrepair-rs
-only on syntax errors. This can recover single quotes, unquoted keys and string values,
+before a bare object or a supported fence. After a serde_json syntax error, it escapes
+raw control characters and literal backslashes introducing invalid escapes inside quoted
+strings, then retries serde_json if anything changed. Valid JSON escapes keep their meaning,
+so a single backslash followed by `t` still decodes to a tab even in a path.
+If parsing still fails, jsonrepair-rs receives the protected input. This can recover
+single quotes, unquoted keys and string values,
 comments, misplaced commas and missing closing delimiters. Repair can preserve a partial
 transcript but cannot reconstruct missing words. Repaired objects pass through the same
 field and candidate validation. Invalid schemas never trigger another parse attempt.

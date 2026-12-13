@@ -123,6 +123,33 @@ fn model_json_repair_preserves_transcript_and_validates_metadata() {
 }
 
 #[test]
+fn model_json_repair_preserves_literal_backslashes_and_control_characters() {
+    for (wire, expected) in [
+        (
+            r#"{"text":"请打开 C:\Users\Alice\docs"} trailing"#,
+            r"请打开 C:\Users\Alice\docs",
+        ),
+        (r#"{"text":"C:\Users\Alice\docs",}"#, r"C:\Users\Alice\docs"),
+        (r#"{text:'C:\Users\Alice\docs'}"#, r"C:\Users\Alice\docs"),
+        (
+            r#"{"text":"\u12x4 \u4e2d \d+ \文 \"引号\" \\ \/"}"#,
+            r#"\u12x4 中 \d+ \文 "引号" \ /"#,
+        ),
+        (
+            "{\"text\":\"行一\r\n行二\t\u{1f}\"}",
+            "行一\r\n行二\t\u{1f}",
+        ),
+        (r#"{"text":"\q\n\t\uD83D\uDE00"}"#, "\\q\n\t😀"),
+    ] {
+        for parse in [DictationResult::parse, DictationResult::parse_transcript] {
+            assert_eq!(parse(wire).unwrap().text, expected, "{wire:?}");
+        }
+    }
+    assert!(DictationResult::parse("{\"text\":\"bad\0text\"}").is_err());
+    assert!(DictationResult::parse(r#"{"text":"\q","extra":true}"#).is_err());
+}
+
+#[test]
 fn model_json_repair_keeps_schema_and_segment_limits() {
     for wire in [
         r#"prefix {"text":"ok"}"#,

@@ -147,18 +147,69 @@ fn parse_model_object(text: &str) -> Result<Value> {
         text.starts_with('{'),
         "dictation output does not start with a JSON object"
     );
-    if let Ok(object) = serde_json::Map::deserialize(&mut serde_json::Deserializer::from_str(text))
+    let decode = |input: &str| {
+        serde_json::Map::deserialize(&mut serde_json::Deserializer::from_str(input))
+            .map(Value::Object)
+    };
+    if let Ok(object) = decode(text) {
+        return Ok(object);
+    }
+
+    let escaped = repair_string_escapes(text);
+    if escaped != text
+        && let Ok(object) = decode(&escaped)
     {
-        return Ok(Value::Object(object));
+        tracing::debug!("Repaired dictation JSON string escapes");
+        return Ok(object);
     }
 
     // Repair errors may include private transcript fragments.
-    let repaired = jsonrepair_rs::jsonrepair(text)
+    let repaired = jsonrepair_rs::jsonrepair(&escaped)
         .map_err(|_| anyhow::anyhow!("could not repair dictation JSON"))?;
     let object = serde_json::from_str::<serde_json::Map<String, Value>>(&repaired)
         .context("expected one repaired dictation object")?;
     tracing::debug!("Repaired dictation JSON syntax");
     Ok(Value::Object(object))
+}
+
+/// Protect literal backslashes before structural repair can discard them.
+/// Like OpenCode's partial-json parser, leave valid JSON escapes alone.
+fn repair_string_escapes(input: &str) -> String {
+    use std::fmt::Write;
+
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    let mut quote = None;
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, '"' | '\'') => quote = Some(ch),
+            (Some(delimiter), c) if c == delimiter => quote = None,
+            (Some(delimiter), '\\') => {
+                let rest = chars.as_str();
+                let valid_unicode = rest
+                    .strip_prefix('u')
+                    .and_then(|hex| hex.as_bytes().get(..4))
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+                output.push('\\');
+                if valid_unicode
+                    || rest.starts_with(['"', '\\', '/', 'b', 'f', 'n', 'r', 't', delimiter])
+                {
+                    // Consume an escaped quote or backslash without changing string state.
+                    output.push(chars.next().unwrap());
+                } else {
+                    output.push('\\');
+                }
+                continue;
+            }
+            (Some(_), '\0'..='\u{1f}') => {
+                write!(output, "\\u{:04x}", ch as u32).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        output.push(ch);
+    }
+    output
 }
 
 /// Locate all mentions of a supplied name, or none when its occurrence count is ambiguous.
