@@ -37,7 +37,7 @@ impl DictationResult {
         // only at the response boundary. Preserve any such character inside text.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // Some Realtime models return a single labelled line instead of an object.
-        // Never salvage a malformed object or infer metadata from the line.
+        // Do not infer metadata from the labelled line.
         let labelled = text.trim().strip_prefix("text:");
         let result = if let Some(body) = labelled {
             let body = body.trim_matches([' ', '\u{3000}']);
@@ -68,8 +68,8 @@ impl DictationResult {
         Ok(result)
     }
 
-    /// Validate the first complete JSON object, optionally wrapped in a closed JSON code fence.
-    /// Trailing output inside the wrapper is ignored; the object and required text must be valid.
+    /// Validate the first model object after optional syntax repair.
+    /// A complete JSON object takes precedence over any trailing output.
     /// Realtime segment budgets are applied by `parse`, not here.
     pub fn parse_transcript(text: &str) -> Result<Self> {
         #[derive(Deserialize)]
@@ -81,31 +81,7 @@ impl DictationResult {
             #[serde(default)]
             memory_candidates: Value,
         }
-        let text = text.trim_matches([' ', '\t', '\r', '\n']);
-        let text = if text.starts_with("```") {
-            let (opening, body) = text
-                .split_once('\n')
-                .context("incomplete JSON code fence")?;
-            ensure!(
-                matches!(opening.trim_end_matches('\r'), "```json" | "```"),
-                "unsupported JSON code fence"
-            );
-            let (body, closing) = body.rsplit_once('\n').context("unclosed JSON code fence")?;
-            ensure!(closing == "```", "unclosed JSON code fence");
-            body
-        } else {
-            text
-        };
-        let text = text.trim_start_matches([' ', '\t', '\r', '\n']);
-        ensure!(!text.is_empty(), "empty dictation output");
-        ensure!(
-            text.starts_with('{'),
-            "dictation output does not start with a JSON object"
-        );
-        // Decode the leading object once; trailing noise cannot replace text or metadata.
-        let raw = Value::Object(serde_json::Map::deserialize(
-            &mut serde_json::Deserializer::from_str(text),
-        )?);
+        let raw = parse_model_object(text)?;
         let wire: Wire = serde_json::from_value(raw.clone())?;
         ensure!(!wire.text.contains('\0'), "invalid text");
         let context = wire
@@ -138,6 +114,51 @@ impl DictationResult {
             raw,
         })
     }
+}
+
+/// Keep the first valid object unchanged, including when followed by model chatter.
+/// Repair syntax only. Schema errors must never trigger a second interpretation.
+fn parse_model_object(text: &str) -> Result<Value> {
+    let text = text.trim_matches([' ', '\t', '\r', '\n']);
+    ensure!(!text.is_empty(), "empty dictation output");
+    // Skip a prose introduction without extracting nested objects from arrays,
+    // quoted strings, or a later object after a failed first one.
+    let start = text
+        .find(['{', '[', '`', '"', '\u{feff}'])
+        .context("dictation output does not start with a JSON object")?;
+    let text = &text[start..];
+    let text = if text.starts_with("```") {
+        let (opening, body) = text
+            .split_once('\n')
+            .context("incomplete JSON code fence")?;
+        ensure!(
+            matches!(opening.trim_end_matches('\r'), "```json" | "```"),
+            "unsupported JSON code fence"
+        );
+        let (body, closing) = body.rsplit_once('\n').context("unclosed JSON code fence")?;
+        ensure!(closing == "```", "unclosed JSON code fence");
+        body
+    } else {
+        text
+    };
+    let text = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    ensure!(!text.is_empty(), "empty dictation output");
+    ensure!(
+        text.starts_with('{'),
+        "dictation output does not start with a JSON object"
+    );
+    if let Ok(object) = serde_json::Map::deserialize(&mut serde_json::Deserializer::from_str(text))
+    {
+        return Ok(Value::Object(object));
+    }
+
+    // Repair errors may include private transcript fragments.
+    let repaired = jsonrepair_rs::jsonrepair(text)
+        .map_err(|_| anyhow::anyhow!("could not repair dictation JSON"))?;
+    let object = serde_json::from_str::<serde_json::Map<String, Value>>(&repaired)
+        .context("expected one repaired dictation object")?;
+    tracing::debug!("Repaired dictation JSON syntax");
+    Ok(Value::Object(object))
 }
 
 /// Locate all mentions of a supplied name, or none when its occurrence count is ambiguous.

@@ -41,7 +41,6 @@ fn realtime_recovers_only_single_labelled_plain_text_lines() {
         "text: bad\0text",
         r#"text: {"text":"nested"}"#,
         r#"text: "ok", "context":"work""#,
-        r#"{"text": bad}"#,
     ] {
         assert!(DictationResult::parse(invalid).is_err(), "{invalid:?}");
     }
@@ -106,6 +105,48 @@ fn complete_first_object_accepts_json_fences_and_ignores_trailing_noise() {
 }
 
 #[test]
+fn model_json_repair_preserves_transcript_and_validates_metadata() {
+    for wire in [
+        "结果如下：{text: '这些event', context: '事件', memory_candidates: ['event',],}",
+        "```json\n{\"text\":\"这些event\" \"context\":\"事件\",\"memory_candidates\":[\"event\"]}\n```",
+        r#"{"text":"这些event","context":"事件","memory_candidates":["event"]"#,
+        r#"{"text":"这些event", /* comment */ "context":"事件","memory_candidates":["event"],}"#,
+    ] {
+        for parse in [DictationResult::parse, DictationResult::parse_transcript] {
+            let result = parse(wire).unwrap_or_else(|error| panic!("{wire}: {error}"));
+            assert_eq!(result.text, "这些event");
+            assert_eq!(result.context.as_deref(), Some("事件"));
+            assert!(result.metadata_valid);
+            assert_eq!(result.memory_candidates[0].text, "event");
+        }
+    }
+}
+
+#[test]
+fn model_json_repair_keeps_schema_and_segment_limits() {
+    for wire in [
+        r#"prefix {"text":"ok"}"#,
+        "explanation\n```json\n{\"text\":\"ok\",}\n```",
+        r#"{"text":"ok"#,
+        r#"{"text": ok}"#,
+    ] {
+        assert_eq!(DictationResult::parse(wire).unwrap().text, "ok");
+    }
+    for wire in [
+        "{text: 3,}",
+        "{text: null,}",
+        "{context:'ok'}",
+        "{text:'ok',extra:1}",
+        "[{text:'ok'}]",
+    ] {
+        assert!(DictationResult::parse(wire).is_err(), "{wire}");
+    }
+    let large = format!("{{text:'{}'}}", "x".repeat(16_385));
+    assert!(DictationResult::parse(&large).is_err());
+    assert!(DictationResult::parse_transcript(&large).is_ok());
+}
+
+#[test]
 fn realtime_accepts_one_leading_bom_and_preserves_transcript_contents() {
     let wire = "\u{feff}{\"text\":\"这些event\",\"context\":\"事件\",\"memory_candidates\":[]}";
     let result = DictationResult::parse(wire).unwrap();
@@ -156,14 +197,9 @@ fn realtime_results_keep_segment_text_and_json_limits() {
         "```python\n{\"text\":\"ok\"}\n```",
         "```json\n{\"text\":\"ok\"}```",
         "```json\n{\"text\":\"ok\"}\n```\nexplanation",
-        "```json\n{\"text\":\"ok\",}\n```",
         "```json\n{\"text\":\"ok\",\"extra\":true}\n```",
-        "explanation\n```json\n{\"text\":\"ok\"}\n```",
-        r#"prefix {"text":"ok"}"#,
         r#"[{"text":"ok"}]"#,
         r#"["ok",null,[]]"#,
-        r#"{"text":"unfinished"#,
-        r#"{"text":"ok",}"#,
         r#"{}{"text":"ok"}"#,
         "{}",
         r#"{"text":3}"#,
