@@ -1835,12 +1835,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jsonrepair-rs"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14bd602a32b4be9d26fd078fb33ed52ae7e7c5359797a1fbdf1c501ef1c9f1f0"
-
-[[package]]
 name = "keyboard-types"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4256,7 +4250,6 @@ dependencies = [
  "futures-util",
  "hound",
  "jieba-rs",
- "jsonrepair-rs",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-application-services",

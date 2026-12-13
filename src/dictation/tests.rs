@@ -41,6 +41,7 @@ fn realtime_recovers_only_single_labelled_plain_text_lines() {
         "text: bad\0text",
         r#"text: {"text":"nested"}"#,
         r#"text: "ok", "context":"work""#,
+        r#"{"text": bad}"#,
     ] {
         assert!(DictationResult::parse(invalid).is_err(), "{invalid:?}");
     }
@@ -105,32 +106,12 @@ fn complete_first_object_accepts_json_fences_and_ignores_trailing_noise() {
 }
 
 #[test]
-fn model_json_repair_preserves_transcript_and_validates_metadata() {
-    for wire in [
-        "结果如下：{text: '这些event', context: '事件', memory_candidates: ['event',],}",
-        "```json\n{\"text\":\"这些event\" \"context\":\"事件\",\"memory_candidates\":[\"event\"]}\n```",
-        r#"{"text":"这些event","context":"事件","memory_candidates":["event"]"#,
-        r#"{"text":"这些event", /* comment */ "context":"事件","memory_candidates":["event"],}"#,
-    ] {
-        for parse in [DictationResult::parse, DictationResult::parse_transcript] {
-            let result = parse(wire).unwrap_or_else(|error| panic!("{wire}: {error}"));
-            assert_eq!(result.text, "这些event");
-            assert_eq!(result.context.as_deref(), Some("事件"));
-            assert!(result.metadata_valid);
-            assert_eq!(result.memory_candidates[0].text, "event");
-        }
-    }
-}
-
-#[test]
 fn model_json_repair_preserves_literal_backslashes_and_control_characters() {
     for (wire, expected) in [
         (
             r#"{"text":"请打开 C:\Users\Alice\docs"} trailing"#,
             r"请打开 C:\Users\Alice\docs",
         ),
-        (r#"{"text":"C:\Users\Alice\docs",}"#, r"C:\Users\Alice\docs"),
-        (r#"{text:'C:\Users\Alice\docs'}"#, r"C:\Users\Alice\docs"),
         (
             r#"{"text":"\u12x4 \u4e2d \d+ \文 \"引号\" \\ \/"}"#,
             r#"\u12x4 中 \d+ \文 "引号" \ /"#,
@@ -150,27 +131,30 @@ fn model_json_repair_preserves_literal_backslashes_and_control_characters() {
 }
 
 #[test]
-fn model_json_repair_keeps_schema_and_segment_limits() {
+fn only_complete_text_survives_truncated_model_objects() {
     for wire in [
-        r#"prefix {"text":"ok"}"#,
-        "explanation\n```json\n{\"text\":\"ok\",}\n```",
-        r#"{"text":"ok"#,
-        r#"{"text": ok}"#,
+        r#"{"text":"完成, [1]""#,
+        r#"{"text":"完成, [1]", "context":"事件"#,
+        r#"{"text":"完成, [1]", "context":"事件", "memory_candidates":["a","b"#,
+        r#"{"text":"完成, [1]", "context":"事件", "memory_candidates":[] "#,
     ] {
-        assert_eq!(DictationResult::parse(wire).unwrap().text, "ok");
+        for parse in [DictationResult::parse, DictationResult::parse_transcript] {
+            let result = parse(wire).unwrap();
+            assert_eq!(result.text, "完成, [1]");
+            assert!(result.context.is_none());
+            assert!(result.memory_candidates.is_empty());
+            assert!(!result.metadata_valid);
+        }
     }
     for wire in [
-        "{text: 3,}",
-        "{text: null,}",
-        "{context:'ok'}",
-        "{text:'ok',extra:1}",
-        "[{text:'ok'}]",
+        r#"{"text":"unfinished, \"context\":\""#,
+        r#"{"text":"ok", "extra":"unfinished"#,
+        r#"{"text":"ok", "context":bad}"#,
+        "{text:'ok'}",
+        r#"{"text":"ok" /* comment */}"#,
     ] {
         assert!(DictationResult::parse(wire).is_err(), "{wire}");
     }
-    let large = format!("{{text:'{}'}}", "x".repeat(16_385));
-    assert!(DictationResult::parse(&large).is_err());
-    assert!(DictationResult::parse_transcript(&large).is_ok());
 }
 
 #[test]
@@ -224,9 +208,14 @@ fn realtime_results_keep_segment_text_and_json_limits() {
         "```python\n{\"text\":\"ok\"}\n```",
         "```json\n{\"text\":\"ok\"}```",
         "```json\n{\"text\":\"ok\"}\n```\nexplanation",
+        "```json\n{\"text\":\"ok\",}\n```",
         "```json\n{\"text\":\"ok\",\"extra\":true}\n```",
+        "explanation\n```json\n{\"text\":\"ok\"}\n```",
+        r#"prefix {"text":"ok"}"#,
         r#"[{"text":"ok"}]"#,
         r#"["ok",null,[]]"#,
+        r#"{"text":"unfinished"#,
+        r#"{"text":"ok",}"#,
         r#"{}{"text":"ok"}"#,
         "{}",
         r#"{"text":3}"#,

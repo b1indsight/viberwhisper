@@ -121,12 +121,6 @@ impl DictationResult {
 fn parse_model_object(text: &str) -> Result<Value> {
     let text = text.trim_matches([' ', '\t', '\r', '\n']);
     ensure!(!text.is_empty(), "empty dictation output");
-    // Skip a prose introduction without extracting nested objects from arrays,
-    // quoted strings, or a later object after a failed first one.
-    let start = text
-        .find(['{', '[', '`', '"', '\u{feff}'])
-        .context("dictation output does not start with a JSON object")?;
-    let text = &text[start..];
     let text = if text.starts_with("```") {
         let (opening, body) = text
             .split_once('\n')
@@ -155,53 +149,63 @@ fn parse_model_object(text: &str) -> Result<Value> {
         return Ok(object);
     }
 
-    let escaped = repair_string_escapes(text);
-    if escaped != text
-        && let Ok(object) = decode(&escaped)
-    {
-        tracing::debug!("Repaired dictation JSON string escapes");
-        return Ok(object);
+    let (mut escaped, last_field) = repair_string_escapes(text);
+    match decode(&escaped) {
+        Ok(object) => Ok(object),
+        Err(error) if error.is_eof() => {
+            // Streaming previews may show partial words. Final delivery requires
+            // a closed text string. Only discard a truncated optional field.
+            if let Some(comma) = last_field {
+                let tail = escaped[comma + 1..].trim_start();
+                if tail.is_empty()
+                    || tail.starts_with("\"context\"")
+                    || tail.starts_with("\"memory_candidates\"")
+                {
+                    escaped.truncate(comma);
+                }
+            }
+            escaped.push('}');
+            let mut object = serde_json::from_str::<serde_json::Map<String, Value>>(&escaped)?;
+            // Leave unknown keys for Wire to reject. Never learn from a partial response.
+            object.remove("context");
+            object.remove("memory_candidates");
+            Ok(Value::Object(object))
+        }
+        Err(error) => Err(error.into()),
     }
-
-    // Repair errors may include private transcript fragments.
-    let repaired = jsonrepair_rs::jsonrepair(&escaped)
-        .map_err(|_| anyhow::anyhow!("could not repair dictation JSON"))?;
-    let object = serde_json::from_str::<serde_json::Map<String, Value>>(&repaired)
-        .context("expected one repaired dictation object")?;
-    tracing::debug!("Repaired dictation JSON syntax");
-    Ok(Value::Object(object))
 }
 
-/// Protect literal backslashes before structural repair can discard them.
-/// Like OpenCode's partial-json parser, leave valid JSON escapes alone.
-fn repair_string_escapes(input: &str) -> String {
+/// Escape invalid backslashes and raw controls, tracking the last top-level
+/// field boundary for EOF recovery without interpreting punctuation in strings.
+fn repair_string_escapes(input: &str) -> (String, Option<usize>) {
     use std::fmt::Write;
 
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars();
-    let mut quote = None;
+    let mut quoted = false;
+    let mut depth = 0usize;
+    let mut last_field = None;
     while let Some(ch) = chars.next() {
-        match (quote, ch) {
-            (None, '"' | '\'') => quote = Some(ch),
-            (Some(delimiter), c) if c == delimiter => quote = None,
-            (Some(delimiter), '\\') => {
+        match ch {
+            '"' => quoted = !quoted,
+            '{' | '[' if !quoted => depth += 1,
+            '}' | ']' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 1 => last_field = Some(output.len()),
+            '\\' if quoted => {
                 let rest = chars.as_str();
                 let valid_unicode = rest
                     .strip_prefix('u')
                     .and_then(|hex| hex.as_bytes().get(..4))
                     .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
                 output.push('\\');
-                if valid_unicode
-                    || rest.starts_with(['"', '\\', '/', 'b', 'f', 'n', 'r', 't', delimiter])
-                {
-                    // Consume an escaped quote or backslash without changing string state.
+                if valid_unicode || rest.starts_with(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']) {
                     output.push(chars.next().unwrap());
                 } else {
                     output.push('\\');
                 }
                 continue;
             }
-            (Some(_), '\0'..='\u{1f}') => {
+            '\0'..='\u{1f}' if quoted => {
                 write!(output, "\\u{:04x}", ch as u32).unwrap();
                 continue;
             }
@@ -209,7 +213,7 @@ fn repair_string_escapes(input: &str) -> String {
         }
         output.push(ch);
     }
-    output
+    (output, last_field)
 }
 
 /// Locate all mentions of a supplied name, or none when its occurrence count is ambiguous.

@@ -243,17 +243,17 @@ characters, additional lines, braces, brackets, code fences, leading double quot
 a text-only object with invalid metadata and no candidates. The normal byte limits and
 response correlation checks still apply. HTTP cleanup does not accept labelled lines.
 
-Realtime and HTTP cleanup share a model-output parser. It skips a prose introduction
-before a bare object or a supported fence. After a serde_json syntax error, it escapes
-raw control characters and literal backslashes introducing invalid escapes inside quoted
-strings, then retries serde_json if anything changed. Valid JSON escapes keep their meaning,
-so a single backslash followed by `t` still decodes to a tab even in a path.
-If parsing still fails, jsonrepair-rs receives the protected input. This can recover
-single quotes, unquoted keys and string values,
-comments, misplaced commas and missing closing delimiters. Repair can preserve a partial
-transcript but cannot reconstruct missing words. Repaired objects pass through the same
-field and candidate validation. Invalid schemas never trigger another parse attempt.
-Arrays, unsupported or unclosed fences, unknown fields and invalid required text still fail
+Realtime and HTTP cleanup share a model-output parser. It tries serde_json first.
+On syntax errors it escapes raw control characters and literal backslashes introducing
+invalid escapes inside double-quoted strings. Valid escapes keep their JSON meaning.
+If input ends before the object closes, the parser can recover a complete text string
+by closing the object or dropping a final incomplete context or memory_candidates field.
+This recovery discards all metadata to prevent learning from a partial response.
+An unfinished text string still fails final validation, even if the streaming preview
+already showed some words. Realtime also accepts a single leading BOM within its byte budget.
+
+Leading prose, single quotes, unquoted keys, trailing commas before a closing brace,
+arrays, unsupported or unclosed fences, unknown fields and invalid required text still fail
 validation. Realtime's 64 KiB input limit includes the fence and ignored suffix, and its 16 KiB
 text limit is unchanged. Raw model output remains in diagnostic logs; accepting a fence does not
 make the original response strict JSON or establish that its context or candidates are correct.
