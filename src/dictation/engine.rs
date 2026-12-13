@@ -296,16 +296,15 @@ async fn worker(
             }
             Ok(()) if !job.cancelled.is_cancelled() => {
                 let errors = std::mem::take(&mut recording.segment_errors);
-                let summary = errors
-                    .first()
-                    .map(|(_, error)| error.clone())
-                    .unwrap_or_else(|| "Realtime segment failed".into());
+                // The preceding success arm handles recordings without segment errors.
+                let (index, summary) = &errors[0];
                 tracing::warn!(
                     failed_segments = errors.len(),
+                    first_failed_request_id = %format_args!("{}-{index}", recording.id),
                     error = %summary,
                     "Realtime dictation completed with segment failures"
                 );
-                *job.failure.lock().unwrap() = Some(summary);
+                *job.failure.lock().unwrap() = Some(summary.clone());
                 Err(SessionError::PartialFailure {
                     errors: errors
                         .into_iter()
@@ -643,6 +642,7 @@ impl Recording {
                 }
                 tracing::warn!(
                     index = self.index,
+                    request_id = %correlation,
                     %error,
                     "Realtime segment response failed validation; cleaning up and continuing recording"
                 );
@@ -656,6 +656,7 @@ impl Recording {
         };
         // Log lengths without exposing dictation contents.
         tracing::debug!(
+            request_id = %correlation,
             final_chars = result.text.chars().count(),
             "Dictation completed"
         );

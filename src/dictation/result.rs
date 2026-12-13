@@ -33,6 +33,9 @@ impl DictationResult {
     /// Validate a Realtime segment within its JSON and UTF-8 text budgets.
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() <= 64 * 1024, "dictation response is too large");
+        // Count a leading byte-order mark against the wire budget, then remove it
+        // only at the response boundary. Preserve any such character inside text.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // Some Realtime models return a single labelled line instead of an object.
         // Never salvage a malformed object or infer metadata from the line.
         let labelled = text.trim().strip_prefix("text:");
@@ -93,6 +96,12 @@ impl DictationResult {
         } else {
             text
         };
+        let text = text.trim_start_matches([' ', '\t', '\r', '\n']);
+        ensure!(!text.is_empty(), "empty dictation output");
+        ensure!(
+            text.starts_with('{'),
+            "dictation output does not start with a JSON object"
+        );
         // Decode the leading object once; trailing noise cannot replace text or metadata.
         let raw = Value::Object(serde_json::Map::deserialize(
             &mut serde_json::Deserializer::from_str(text),
