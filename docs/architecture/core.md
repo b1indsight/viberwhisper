@@ -183,7 +183,7 @@ that must remain available for later sessions.
 | Variant | Description |
 |---|---|
 | `Routing(SessionRoutingError)` | No active session or a mismatched session ID |
-| `NoChunks` | Recording too short to produce any audio |
+| `NoChunks` | HTTP input closed without any submitted chunks. Without a recorder fault, desktop finalization ends quietly regardless of elapsed time. |
 | `Cancelled` | User dismissed recognition. No warning or text is delivered. |
 | `RecognitionFailure` | Recognition terminated before usable text was available. A typed cause selects the warning. |
 | `PartialFailure { partial_text, errors }` | One or more chunks failed; includes any successful text |

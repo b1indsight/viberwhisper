@@ -29,15 +29,17 @@ stop arrived before the audio notification.
 
 - **Microphone.** The [CPAL error callbacks](../../src/audio/recorder.rs) log
   `Stream error` and wake the listener to stop and finalize captured audio.
-  Empty input alone finishes quietly.
+  Empty input alone finishes quietly. A failed in-recording WAV encode retains PCM until stop.
 - **Backlog.** Both desktop modes cap buffered mono PCM at 60 seconds of
   unconsumed samples. Overflow stops accepting PCM and wakes the listener.
   Realtime also queues up to 300 frames of about 200 ms each. A full or
   disconnected frame channel fails the recording. Neither bound limits total duration.
-- **Speech filtering.** [Pause detection and VAD](audio.md) cut segments and
-  suppress silent or non-speech input. Both backends skip excluded uploads.
-  Realtime buffers each segment locally until speech is detected. A successful empty transcript can
-  therefore close quietly. A failed in-recording WAV encode retains PCM until stop.
+- **Speech filtering.** Both backends skip segments with no detected speech.
+  [Pause cuts](audio.md#desktop-pause-boundaries) require two seconds of audio and
+  800 ms of quiet after speech. Stop can submit a shorter voiced tail. Realtime
+  can begin uploading before a cut, once the segment passes the local checks.
+  A [local processing error](transcriber.md#speech-detection-before-upload)
+  prevents an HTTP upload and marks that chunk as failed.
 - **HTTP.** The [worker](../../src/core/orchestrator.rs) can queue two chunks
   behind an active request. A full or closed queue fails that chunk. A failed
   [API call](../../src/transcriber/api.rs) also leaves recording active.
@@ -63,8 +65,8 @@ stop arrived before the audio notification.
    a conflicting session or capture startup failure can prevent entry into
    recording. A microphone startup error displays a dismissible warning. The microphone gain panel suppresses new starts.
 2. [Finalization](../../src/core/recognition.rs) suppresses empty success,
-   missing chunks, cancellation and routing errors. Input failure, partial failure or timeout
-   can show a warning even without text. HTTP cleanup failure or empty output
+   missing chunks, cancellation and routing errors. Recording and recognition failures
+   or timeouts can show a warning even without text. HTTP cleanup failure or empty output
    falls back to the STT text. Realtime bypasses HTTP cleanup.
 3. A failed native preview open can prevent confirmation. An editable preview
    keeps the session busy until resolved. A new start on an error-only preview

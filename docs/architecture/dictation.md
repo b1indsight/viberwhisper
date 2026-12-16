@@ -16,7 +16,7 @@ Realtime is disabled by default. An omitted URL resolves to
 - `engine`: one persistent async worker and reusable connection, recording-scoped I/O and cancellation,
   bounded backlog, ordered pause-aware response segments capped at 30 seconds, final text concatenation without deduplication.
 - `audio::PcmResampler`: shared stateful conversion with explicit output rate, filter-delay and final-tail compensation; Realtime output remains 24 kHz.
-- `audio::segment`: shared source-cursor cuts; desktop uses pause detection, offline/evaluation explicitly retain fixed boundaries.
+- `audio::segment`: pause detection for desktop and ordinary prompt-lab runs, fixed boundaries for file conversion and explicit scenarios.
 - `transport`: standard session/response events, explicit audio-item references and context input,
   out-of-band responses, correlation, final-event consistency, completion status and item deletion.
 - `text_stream`: provisional top-level JSON `text` decoding across escaped strings and surrogate pairs;
@@ -112,36 +112,35 @@ downgrading requires the matching old configuration.
 
 ## Audio and lifecycle
 
-The existing recorder emits 200 ms WAV envelopes internally in Realtime mode. This avoids adding
-a second recorder/callback protocol; shared `audio::decode_mono` uses the existing validated WAV
-reader, and the network worker maintains one resampler per recording. The small headers never reach the service. The microphone callback only
-collects/downmixes input and notifies readiness; network and inference stay off the UI thread.
+The recorder sends the desktop worker WAV packets of about 200 ms. The worker skips
+leading packets confirmed silent, decodes retained packets with `audio::decode_mono`
+and resamples to 24 kHz. The service receives PCM. Inference and network I/O run off
+the UI thread.
 
-The desktop worker skips leading frames that the shared energy check confirms are silent.
-Each segment starts in a local buffer. A complete 50 ms window above the energy threshold
-and a positive VAD frame wholly inside that segment allow prefix creation and upload.
-The worker sends the buffered samples once, then streams subsequent slices including pauses.
-Only an approved segment can open or reconnect a desktop socket.
+1. **Buffer locally.** Each segment needs its own speech evidence. A complete audible
+   50 ms window and a positive VAD frame wholly within this segment allow the desktop
+   worker to open or reuse a socket, declare the prefix and send the buffered samples once.
+2. **Stream through pauses.** Subsequent samples append in order. The client owns all
+   boundaries (`turn_detection` is null). A [pause cut](audio.md#desktop-pause-boundaries)
+   requires 48,000 source samples and 800 ms of quiet after speech. The hard limit is
+   30 seconds or the byte capacity, whichever comes first. Stop flushes the resampler
+   and closes even a shorter tail.
+3. **Resolve the segment.** If upload has already begun, commit the buffered server audio.
+   Otherwise run the [final local checks](audio.md#speech-detection-and-upload-loudness)
+   before the first append. Upload and commit only a positive result. Discard non-speech
+   locally. A detection error fails the operation without uploading that segment.
 
-Desktop `Recording` applies the shared pause-aware segmenter to 24 kHz PCM before appending
-each contiguous slice. After speech evidence, a pause cut requires at least 48,000 source
-samples in this segment and 800 ms of consecutive analyzed quiet. The stop tail can be shorter.
-The hard limit remains 30 seconds or the canonical byte capacity, whichever comes first.
-Adjacent segments preserve all retained samples without overlap. Acoustic VAD does
-not determine sentence meaning or tone. Endpoint failures degrade to fixed cuts for that recording.
-`turn_detection` remains null: the client owns all commits, prefix declarations and cleanup.
-Raw capture, offline conversion and explicit scenario diagnostics retain fixed boundaries;
-ordinary prompt-lab evaluation uses the desktop pause-aware path.
+For an approved segment shorter than 100 ms, the client appends silence to reach
+2,400 samples at 24 kHz before commit. This protocol padding is separate from the
+zero padding used for VAD inference. Neither changes the measured source duration.
 
-Recorder backlog and the 300-frame worker channel are bounded separately. Overflow is an explicit
-failure and stops recording on the next readiness event. Fault-triggered cancellation retains
-already completed, validated segment text as a partial failure; explicit user cancellation
-suppresses it. Both discard the recording's memory updates. The existing fault reason distinguishes
-these cases without introducing another cancellation state. During response generation, subsequent
-frames queue locally. Stop flushes the resampler and retains short voiced tails.
-For segments still buffered at a cut or stop, the worker checks energy and reuses settled
-streaming/tail evidence or runs whole-segment VAD before the first append. A failed final
-check reports an error without uploading the segment. Unvoiced segments are discarded locally.
+The recorder backlog and the 300-packet worker channel have separate limits. Later audio
+queues while a response is in progress. Overflow stops recording and retains validated
+text with a warning. Explicit cancellation discards the text. Neither outcome updates memory.
+
+Ordinary prompt-lab runs use this desktop path. File conversion and explicit scenarios
+use fixed boundaries and may connect before analyzing audio. They still require positive
+speech evidence before uploading a segment.
 
 The service must accept `max_output_tokens=4096`, text item creation/acknowledgement, text delta/done
 events, cancellation and item deletion. Before the first audio append of every segment, the client
@@ -185,26 +184,24 @@ the same language separator as final output. Delta text may differ from the comp
 only agreement between `response.output_text.done` and completed `response.done`, followed by
 the existing JSON/schema checks, authorizes final text. Existing final preparation applies local
 corrections, then the UI reconciles its read-only draft before allowing edits or confirmation.
-Progress never creates confirmation feedback, history or destination input. Requests still occur
-at a 30-second boundary or stop, and now also at suitable sustained pauses while recording continues.
-During responses, later input waits in the existing bounded queue; an early acoustic cut does not
-promise immediate submission under backlog. Stable-prefix declarations and both item-deletion acknowledgements are unchanged.
+Provisional text never creates confirmation feedback, history or destination input.
 
-Each recording
-works on a copy of memory; cancellation/failure discards its updates. Successful desktop recordings
-retain original term spellings and displayed ranges with a single-use feedback handle. Only successful preview delivery commits
-observations rebuilt from the final edited text and saves memory atomically. Dropping the handle,
-clearing or cancelling the preview discards the recording. The worker answers connection control
-traffic while awaiting feedback and processes the next recording only after feedback or discard.
-The connection persists across successful recordings and topics. While waiting for speech
-in each segment, the socket retains its idle deadline. Local frames leave the 25-second Ping
-interval and separate 10-second write and reply deadlines running. After an interruption,
-the worker resumes flushing the queued Ping without sending a duplicate. An unresponsive socket is discarded while
-the worker keeps waiting for audio. A stale connection that fails during prefix setup before
-any audio upload reconnects once cleanly. Completed-response validation
-or JSON-parsing errors on one live segment delete that segment's items and allow subsequent
-segments in the same recording to continue (returning partial text without learning). Interrupted
-or failed connections during upload/commit are retired without ambiguous audio replay.
+Each recording works on a copy of memory. A successful recording returns a single-use
+feedback handle with the original term spellings and displayed ranges. Only successful
+preview delivery commits observations rebuilt from the final edited text and saves memory
+atomically. Dropping the handle discards the updates. The worker handles control traffic
+while awaiting feedback and accepts the next recording after feedback or discard.
+
+While waiting for speech, the worker keeps a reused socket alive. Microphone packets
+leave the 25-second Ping interval and separate 10-second write and reply deadlines intact.
+If a packet interrupts a write, the worker resumes flushing the queued Ping without
+sending a duplicate. An idle socket failure retires the connection while the worker keeps
+waiting for speech. A failed prefix setup on a reused socket allows one fresh connection
+before upload. An interrupted upload or commit retires the connection without replay.
+
+A completed response that fails validation or JSON parsing counts as a failed segment.
+The worker deletes its items and can continue with the next segment. Validated text
+remains available for confirmation without learning.
 
 Short-term observations are separate from config and ordinary history.jsonl. Repeated segments
 from one recording do not count as independent support. A corrupt memory file falls back to
@@ -336,11 +333,10 @@ manual evidence. Refreshed candidates are deduplicated and bounded to eight per 
 also disables correction loading, learning and application. Offline and seeded evaluation retain
 their existing isolation and never load the personal correction table.
 
-While awaiting microphone frames, the existing worker also polls the connection for incoming
-control traffic. Ping receives Pong and server errors fail the recording before stop. Other
-protocol events are retained in order for their consumer, with a 32-event bound; exceeding it
-fails explicitly rather than dropping events or growing memory without limit. No extra reader
-task or separate connection lifecycle is introduced.
+During an active upload the worker also reads control traffic while waiting for microphone
+frames. It answers Ping with Pong and reports server errors as recording failures. It queues
+other protocol events in order for their consumer. Exceeding the 32-event limit fails the
+recording. Idle sockets follow the separate [heartbeat rules](#audio-and-lifecycle).
 
 ## Validation boundaries
 

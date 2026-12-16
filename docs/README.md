@@ -22,12 +22,13 @@
 
 | 文档 | 当前职责 |
 |---|---|
-| [audio](architecture/audio.md) | 麦克风录音、分段、增益与 Silero VAD 静音过滤 |
+| [audio](architecture/audio.md) | 麦克风录音、按停顿切段、音量检查、Silero 人声检测与增益 |
+| [录音与识别排查](architecture/transcription-stops.md) | 区分空录音、未检出人声、设备断流、识别失败与等待超时 |
 | [core](architecture/core.md) | 进程入口、严格 v3 配置、提示词准备/保存/重载、CLI、录音状态机与会话编排 |
 | [ui](architecture/ui.md) | 桌面事件循环、首次设置、原生预览与确认投递 |
 | [input](architecture/input.md) | 热键与托盘驱动、文字投递契约 |
 | [platform](architecture/platform.md) | macOS / Windows 原生预览、目标恢复、文字输入、剪贴板与权限 |
-| [transcriber](architecture/transcriber.md) | HTTP STT、分段请求、固定重试与文字拼接 |
+| [transcriber](architecture/transcriber.md) | HTTP STT 的上传条件、本地处理错误与请求重试 |
 | [dictation](architecture/dictation.md) | Realtime 生命周期、流式正文、已保存组件拼接与短段仅省略示例、语境与确认后学习 |
 | [postprocess](architecture/postprocess.md) | 完整 system 配置的直接消费、HTTP LLM 整理、结构化校验、共用纠错规则及记忆所有权 |
 | [prompt-lab](architecture/prompt-lab.md) | 隔离配置候选、录音数据集、WER / 专有名词指标、语义复核与 JSON 报告 |

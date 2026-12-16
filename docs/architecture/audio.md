@@ -33,28 +33,25 @@ using checked arithmetic before allocating the byte buffer.
 
 ## Audible-Window Classification
 
-`contains_audible_window` decodes one complete `WavChunk` and applies the same target-neutral
-policy to live and offline audio. Integer samples are normalized by their declared bit depth;
-floating-point samples are interpreted at full scale. Energy is measured across complete channel
-frames so duration does not change with channel count.
+`contains_audible_window` scans the WAV in 50 ms RMS windows. It normalizes integer samples
+by bit depth and treats floating-point samples as full scale. Windows include all channels
+for the same time span. The first window above −50 dBFS passes the energy check.
 
-The classifier uses 50 ms RMS windows and considers a chunk audible as soon as any complete or
-trailing window exceeds -50 dBFS. The wider window smooths brief fluctuations, while the
-any-window rule keeps short utterances on the normal STT path. The classifier exits at the first
-audible window. These values are fixed module policy rather than persisted configuration.
+For a closed segment, the scan includes the final partial window. Before a live Realtime
+upload, `has_full_audible_window` checks only complete windows because later samples can
+lower a partial window's RMS. An audible segment still needs a positive speech decision.
 
-Malformed WAV decoding returns `hound::Error`; invalid specifications, non-finite samples, and
-unrepresentable window sizes are treated as audible. The transcriber also fails open on the decode
-error, so uncertain local analysis always preserves the previous upload/error behavior.
+Inconclusive measurements, such as non-finite samples, pass to WAV validation. A decode
+error propagates to the caller. Neither case authorizes upload on its own.
 
 ## Speech Detection and Upload Loudness
 
-`ApiTranscriber` calls `prepare_for_transcription` once before its retry loop. The
-processing order is original energy gate, original-audio VAD, then loudness
-adjustment. A rejected chunk returns the existing successful empty transcription;
-an accepted chunk retains every frame, channel and pause. Recording callbacks,
-source WAVs and prompt-lab archives remain unchanged. This gate does not choose boundaries;
-desktop endpointing below closes each segment before upload preprocessing.
+HTTP calls `prepare_for_transcription` on a closed segment before entering the retry loop.
+It checks energy, validates the WAV, checks for speech, then adjusts loudness. The prepared
+audio retains every frame, channel and pause. Source WAVs and prompt-lab archives stay unchanged.
+[Realtime](dictation.md#audio-and-lifecycle) can begin streaming once the current segment has
+both audible audio and speech evidence. It uses the same final checks for segments still
+buffered at a cut or stop.
 
 Silero VAD v6.2 runs locally using CPU-only ONNX Runtime 1.20.0, statically linked
 through pinned ort/ort-sys rc.9. The model is embedded in the binary. A process-wide
@@ -72,8 +69,8 @@ segment stays local and the caller receives an error. If HTTP gain adjustment fa
 positive result, the original bytes remain eligible for upload. There is no first-launch
 model/runtime download.
 
-After energy and WAV validation, a segment's completed streaming evidence replaces the second
-whole-chunk detector run. Known speech needs no tail inference. Otherwise a copied recurrent state
+After energy and WAV validation, the worker reuses a cached speech decision when available.
+Known speech needs no tail inference. Otherwise a copied recurrent state
 checks only unfinished analysis samples, including the endpoint step and resampler residual.
 The FFT resampler rebuilds overlap from its last input block; preview padding never enters the
 live detector or source PCM. Scores carry source intervals, so delayed evidence from a previous
@@ -114,31 +111,27 @@ short recordings and the final tail of longer files use their remaining frames.
 
 ## Desktop Pause Boundaries
 
-The HTTP recorder and Realtime recognition worker use `Segmenter` in `PauseAware` mode. After speech evidence
-(probability ≥0.2), a pause cut requires both 25 consecutive low-probability 32 ms frames
-(800 ms of analyzed quiet) and at least two seconds of source samples in the current segment.
-Both conditions are checked at analysis step boundaries. Stop flushes shorter tails immediately. Renewed speech resets the quiet counter. Pure silence cannot repeatedly trigger
-pause cuts. These are acoustic estimates, not sentence or tone classification; a long thinking
-pause can still split a sentence. The threshold remains an internal initial value, not a setting.
+The HTTP recorder and Realtime worker use `Segmenter` in `PauseAware` mode. After speech
+is detected, a pause cut requires both two seconds of source audio in the current segment
+and 25 consecutive low-probability frames (800 ms). The segmenter checks both conditions
+at each analysis step. Renewed speech resets the quiet counter. A pause can split a
+sentence, but silence alone cannot trigger a pause cut.
 
 `StreamingVad` analyzes an i16/32768-normalized 16 kHz copy using the existing model. A recording
 owns its resampler, partial frame, context and recurrent state across packets and cuts. The shared
 `PcmResampler` takes explicit input/output rates; Realtime output remains 24 kHz. Only model
 inference holds the shared lock, never resampling, source-buffer assembly or network waits.
 
-Source PCM advances in approximately 20 ms steps, with a partial step retained across packets.
-Cuts refer to the current source cursor; consumers append each contiguous slice exactly once.
-Nothing is trimmed, overlapped or retrospectively removed, and original silent pauses stay in
-their segment. The hard capacity takes precedence even inside an analysis step. Stop immediately
-closes a nonempty tail once, without waiting for quiet or fabricating analysis silence. Analysis
-failure logs a warning and disables pause cuts for that recording; hard cuts and the tail remain.
+Source PCM advances in approximately 20 ms steps. The segmenter retains partial steps
+across packets and cuts at the current sample position without overlap. The hard limit
+can fall inside a step. Stop closes a nonempty tail once, even before two seconds.
+If streaming analysis fails, the segmenter logs a warning and falls back to fixed cuts
+for that recording. Buffered segments still require a successful speech check.
 
-HTTP analyzes native mono PCM in the recorder's existing `take_ready_chunk()` flow; Realtime
-analyzes its existing 24 kHz output before append/commit. The HTTP worker receives complete WAVs
-and neither selects boundaries nor decodes/reassembles short recorder frames.
-Both use the canonical capacity calculation above. Offline conversion, prompt-lab evaluation
-and raw dataset capture remain fixed-boundary paths. The English fixture verifies integration,
-not Chinese recognition quality or real microphone endpoint accuracy.
+HTTP analyzes native mono PCM in `take_ready_chunk()` and queues complete WAVs. Realtime
+analyzes the resampled 24 kHz stream. Ordinary prompt-lab evaluation follows the desktop
+path for the selected backend. Offline conversion, explicit Realtime scenarios and raw
+dataset capture use fixed boundaries.
 
 ## Live Recorder
 
