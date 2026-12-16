@@ -865,7 +865,7 @@ fn evaluate_with(
         };
         if !compatible {
             return Err(RegressionError::Invalid(
-                "Realtime comparison must keep policy, case order, clock and assertions unchanged"
+                "Realtime comparison must keep policy, case order, clock and assertions unchanged; rerun a compatible baseline"
                     .into(),
             ));
         }
@@ -1681,7 +1681,7 @@ mod tests {
             let mut legacy = report.clone();
             legacy.realtime.as_mut().unwrap().policy_version = old_policy.into();
             let error = legacy.validate_contract().unwrap_err().to_string();
-            assert!(error.contains("realtime-context-memory-v5") && error.contains("rerun"));
+            assert!(error.contains(super::super::realtime::POLICY) && error.contains("rerun"));
             let mut value = serde_json::to_value(&legacy).unwrap();
             // Preflight must run before old nested objects fail the new string assertion types.
             value["realtime"]["cases"]["schema_version"] = 1.into();
@@ -1691,7 +1691,7 @@ mod tests {
             });
             fs::write(&output, serde_json::to_vec(&value).unwrap()).unwrap();
             let error = EvaluationReport::read(&output).unwrap_err().to_string();
-            assert!(error.contains("realtime-context-memory-v5") && error.contains("rerun"));
+            assert!(error.contains(super::super::realtime::POLICY) && error.contains("rerun"));
             assert!(error.contains("migrate"));
         }
         let mut old_cases = report.clone();
@@ -1722,7 +1722,8 @@ mod tests {
         complete.validate_contract().unwrap();
         // A typed baseline supplied by an in-process caller must be rejected before any new STT.
         let mut legacy = complete.clone();
-        legacy.realtime.as_mut().unwrap().policy_version = "realtime-context-memory-v4".into();
+        legacy.realtime.as_mut().unwrap().policy_version = "realtime-context-memory-v5".into();
+        legacy.validate_contract().unwrap();
         let mut next = request(directory.path().join("next.json"));
         next.stt = complete.stt.clone();
         next.stt.input_layout = Some(viberwhisper::development::INPUT_LAYOUT.into());

@@ -204,13 +204,13 @@ by `comparison.realtime_inputs_changed` and per-case `realtime_seed_changes` wit
 Ordinary and scenario reports cannot compare directly. String topics no longer distinguish creating
 a topic from reusing a known label.
 
-Realtime policy `realtime-context-memory-v5` requires cases schema 2, topic strings and proper-noun
+Realtime policy `realtime-context-memory-v6` requires cases schema 2, topic strings and proper-noun
 occurrence strings, with the production NFKC/lowercase, full-name, count and overlap checks. It retains
 the stable-prefix / dynamic / audio input layout and requires its input evidence in every segment
 trace. Readers preflight versions before deserializing nested assertions, so old Realtime cases and
 policy-v1/v2/v3/v4 reports fail with migration/rerun guidance instead of being rescored under the new
 rules. Cross-policy comparisons are rejected before networking; migrate the cases and rerun the
-baseline to compare with policy v5. All new Realtime evaluations,
+baseline to compare with policy v6. Policy v5 reports remain readable. All new Realtime evaluations,
 including ordinary runs without scenarios, record `stt.input_layout=stable-prefix-dynamic-audio-v3`.
 This identity covers history's quoted-record representation and reference-ending boundary as well
 as input order and omission of runtime history below one second. Segment traces include the
@@ -240,7 +240,7 @@ The scoring policy is versioned as `stt-prompt-scoring-v2`:
 
 ## Two-Phase JSON Report
 
-A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-realtime-min-segment-v2`
+A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-realtime-speech-gate-v3`
 for Realtime or `desktop-http-min-segment-v2` for HTTP,
 credential-free saved-settings and normalized-initial-memory hashes, and the existing scoring fields.
 Only the candidate audio-prompt fields are excluded from the saved-settings hash. This conservatively
@@ -248,9 +248,10 @@ requires other saved settings to match, including settings unused by a selected 
 no worker clocks, acknowledgment protocol, stage traces or Memory replay. Historical schema-1/2
 reports remain readable, including `desktop-recognition-v1`; they cannot serve as a baseline for
 the new threshold/gate policy. Schema-3 reports from the withdrawn broader implementation require a rerun.
-Both v2 policies enforce the two-second minimum for pause cuts. Realtime also skips leading silent frames.
-Reports using `desktop-recognition-reference-text-v1` or `desktop-recognition-short-audio-v1`
-remain readable but cannot serve as v2 baselines.
+Both policies enforce the two-second minimum for pause cuts. Realtime v3 gates every segment
+on local speech detection before upload. Earlier `desktop-realtime-min-segment-v2` reports and
+reports using `desktop-recognition-reference-text-v1` or `desktop-recognition-short-audio-v1`
+remain readable but cannot serve as current baselines.
 The new policy cannot compare with STT-only or explicit diagnostic execution, or with different
 settings/initial memory. These checks run before recognition requests; rerun a compatible baseline.
 

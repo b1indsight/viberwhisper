@@ -57,7 +57,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 (24_001, SHORT),
                 (47_999, SHORT),
                 (48_000, NORMAL),
-                (511, SHORT),
+                (1200, SHORT),
                 (48_001, NORMAL),
             ]
         };
@@ -107,11 +107,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
             .unwrap();
         let mut memory = seed.memory(100);
         for (index, (length, _)) in segments.into_iter().enumerate() {
-            let pcm: Vec<_> = if length < 768 {
-                vec![1_000; length]
-            } else {
-                voice.iter().copied().cycle().take(length).collect()
-            };
+            let pcm: Vec<_> = voice.iter().copied().cycle().take(length).collect();
             let mut recording = Recording::for_evaluation(format!("sample:duration-{index}"), 100);
             recording
                 .push(
@@ -181,12 +177,19 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
         let mut connection = Some(Connection::connect(&settings, None).await.unwrap());
         let mut recording = Recording::new(mode);
         let mut memory = Memory::frozen(Default::default());
-        for packet in pcm.chunks(8191) {
+        for (index, packet) in pcm.chunks(8191).enumerate() {
+            // A single packet can close a silent segment and start a voiced one.
+            // Evidence from the second must never authorize uploading the first.
+            let mut input = Vec::new();
+            if mode == Segmentation::PauseAware && index == 0 {
+                input.resize(30 * 24_000, 0);
+            }
+            input.extend_from_slice(packet);
             recording
                 .push(
                     &mut connection,
                     &mut memory,
-                    &crate::audio::chunk::encode_i16_wav(packet, 24_000).unwrap(),
+                    &crate::audio::chunk::encode_i16_wav(&input, 24_000).unwrap(),
                 )
                 .await
                 .unwrap();
@@ -325,9 +328,30 @@ async fn quick_silent_recordings_do_not_require_a_realtime_service() {
 }
 
 #[tokio::test]
+async fn audible_noise_and_subframe_clicks_never_open_a_realtime_connection() {
+    // Both exceed the energy threshold. A background tone or a stop-time click
+    // must finish locally even if the configured service is offline.
+    let (listener, settings) = listen().await;
+    drop(listener);
+    tokio::task::spawn_blocking(move || {
+        let engine = SessionOrchestrator::new_realtime(settings, None, None, None).unwrap();
+        for samples in [vec![1000; 16_000], vec![1000; 160]] {
+            let frame = crate::audio::chunk::encode_i16_wav(&samples, 16_000).unwrap();
+            assert!(contains_audible_window(&frame).unwrap());
+            let id = SessionId(samples.len() as u64);
+            engine.start_session(id).unwrap();
+            engine.on_chunk_ready(id, frame);
+            assert!(engine.finish_session(id).unwrap().is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
-    // After speech starts, a full silent segment and its tail must still clear
-    // their prefixes. The next recording should omit only its leading silence.
+    // After speech, neither a full silent segment nor its tail may declare a
+    // prefix. The next message on the reused socket must belong to new speech.
     let (listener, settings) = listen().await;
     let server = tokio::spawn(async move {
         let mut socket = accept_session(&listener).await;
@@ -349,14 +373,6 @@ async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
             )
             .await;
             delete_segment(&mut socket, id).await;
-            if id == "initial" {
-                for prefix in ["silent-limit", "silent-tail"] {
-                    declare_prefix(&mut socket, prefix).await;
-                    expect_event(&mut socket, "input_audio_buffer.clear").await;
-                    send_json(&mut socket, json!({"type":"input_audio_buffer.cleared"})).await;
-                    crate::dictation::test_support::delete_audio(&mut socket, prefix).await;
-                }
-            }
         }
     });
     timeout(
@@ -391,9 +407,9 @@ async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
 }
 
 #[tokio::test]
-async fn silent_cleanup_failure_retires_the_socket_without_losing_following_speech() {
-    // A server can drop the clear acknowledgement during a long pause. The
-    // next word must use a fresh socket without resending the first word.
+async fn silent_segments_after_disconnect_wait_for_speech_before_reconnecting() {
+    // The server closes after the first word. A silent hard-limit segment
+    // must not start a new request before the next word arrives.
     let (listener, settings) = listen().await;
     let server = tokio::spawn(async move {
         for id in ["first", "second"] {
@@ -409,8 +425,6 @@ async fn silent_cleanup_failure_retires_the_socket_without_losing_following_spee
             .await;
             delete_segment(&mut socket, id).await;
             if id == "first" {
-                declare_prefix(&mut socket, "silence").await;
-                expect_event(&mut socket, "input_audio_buffer.clear").await;
                 socket.close(None).await.unwrap();
             }
         }

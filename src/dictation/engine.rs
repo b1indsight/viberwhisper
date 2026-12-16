@@ -277,7 +277,7 @@ async fn worker(
                     let frame = if recording.resampler.is_none() {
                         first_audible_frame(&mut connection, &mut job.frames).await
                     } else if let Some(socket) = connection.as_mut()
-                        && !recording.segment.is_empty()
+                        && socket.has_segment()
                     {
                         tokio::select! {
                             frame = job.frames.recv() => frame,
@@ -330,6 +330,7 @@ async fn worker(
             other => {
                 if job.cancelled.is_cancelled()
                     && let Some(socket) = &mut connection
+                    && socket.has_segment()
                 {
                     // Cancellation is sent using the standard event before retiring an interrupted connection.
                     tokio::select! {
@@ -518,20 +519,17 @@ impl Recording<'_> {
         {
             if start < end {
                 let slice = &pcm[start..end];
-                if self.segment.is_empty() || connection.is_none() {
-                    // A cleanup failure can leave a silent tail in this very packet.
-                    // Keep its timing locally until another sound requires a new socket.
-                    if connection.is_some()
-                        || self.index == 0
-                        || crate::audio::audible_pcm(slice, 24_000)
-                    {
-                        self.begin_segment(connection, memory).await?;
-                    }
-                }
-                if let Some(socket) = connection {
-                    socket.append(slice).await?;
-                }
                 self.segment.extend_from_slice(slice);
+                if let Some(socket) = connection.as_mut().filter(|c| c.has_segment()) {
+                    socket.append(slice).await?;
+                } else if reason.is_none()
+                    && self.segmenter.open_segment_has_speech()
+                    && crate::audio::has_full_audible_window(&self.segment, 24_000)
+                {
+                    // push() has already analyzed all cuts in this packet. Its open
+                    // evidence applies only to the final slice, never an earlier cut.
+                    self.begin_segment(connection, memory).await?;
+                }
             }
             if let Some(reason) = reason {
                 tracing::debug!(
@@ -560,7 +558,7 @@ impl Recording<'_> {
         let id = format!("{}-{}", self.id, self.index);
         if let Some(socket) = connection {
             match socket.begin(prefix, &id).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return socket.append(&self.segment).await,
                 Err(error) if self.live.is_some() => {
                     tracing::warn!(%error, "Realtime prefix setup failed before upload; reconnecting");
                 }
@@ -570,24 +568,16 @@ impl Recording<'_> {
         let (settings, key) = self.live.expect("offline recognition starts connected");
         let socket = connection.insert(Connection::connect(settings, key).await?);
         socket.begin(prefix, &id).await?;
-        if !self.segment.is_empty() {
-            socket.append(&self.segment).await?;
-        }
-        Ok(())
+        socket.append(&self.segment).await
     }
 
-    /// Only cleanup after silence or a terminal response is recoverable. Retire
-    /// the entire socket so no stale audio or context can reach the next request.
-    async fn cleanup(&self, connection: &mut Option<Connection>, silent: bool) -> Result<()> {
+    /// After a terminal response, retire a socket that failed cleanup so no
+    /// stale audio or context can reach the next request.
+    async fn cleanup(&self, connection: &mut Option<Connection>) -> Result<()> {
         let Some(socket) = connection else {
             return Ok(());
         };
-        let result = if silent {
-            socket.clear().await
-        } else {
-            socket.delete_segment().await
-        };
-        if let Err(error) = result {
+        if let Err(error) = socket.delete_segment().await {
             if self.live.is_none() {
                 return Err(error);
             }
@@ -603,17 +593,17 @@ impl Recording<'_> {
         memory: &mut Memory,
         speech: Option<bool>,
     ) -> Result<()> {
-        // Silence is uploaded to preserve the stream timeline, but cannot invent a final transcript.
         let source_samples = self.segment.len();
-        let wav = crate::audio::chunk::encode_i16_wav(&self.segment, 24_000)?.with_speech(speech);
-        let speech = crate::audio::contains_speech_for_dictation(&wav).unwrap_or_else(|error| {
-            tracing::warn!(%error, "Speech classification failed; preserving dictation audio");
-            true
-        });
-        if !speech {
-            return self.cleanup(socket, true).await;
-        }
-        if socket.is_none() {
+        if !socket.as_ref().is_some_and(Connection::has_segment) {
+            // Tails, ambiguous boundaries and fixed cuts may need the final VAD
+            // decision. Neither silence nor failed analysis permits an upload.
+            let wav =
+                crate::audio::chunk::encode_i16_wav(&self.segment, 24_000)?.with_speech(speech);
+            let voiced = crate::audio::contains_speech_for_dictation(&wav)
+                .map_err(|error| TranscribeError::Internal(error.to_string()))?;
+            if !voiced {
+                return Ok(());
+            }
             self.begin_segment(socket, memory).await?;
         }
         let connection = socket
@@ -671,7 +661,7 @@ impl Recording<'_> {
                     progress.publish(self.text(language.clone()));
                 }
                 self.segment_errors.push((self.index, error.to_string()));
-                self.cleanup(socket, false).await?;
+                self.cleanup(socket).await?;
                 return Ok(());
             }
         };
@@ -695,7 +685,7 @@ impl Recording<'_> {
         if let Some((progress, language)) = &self.progress {
             progress.publish(self.text(language.clone()));
         }
-        self.cleanup(socket, false).await?;
+        self.cleanup(socket).await?;
         memory.learn(&self.id, self.index, self.results.last().unwrap(), at);
         Ok(())
     }

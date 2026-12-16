@@ -157,10 +157,7 @@ async fn recording_answers_heartbeat_and_reports_server_error_before_stop() {
         SessionOrchestrator::new_realtime(settings, None, Some(path.clone()), None).unwrap();
     let id = SessionId(42);
     engine.start_session(id).unwrap();
-    engine.on_chunk_ready(
-        id,
-        crate::audio::chunk::encode_i16_wav(&[1000; 16_000], 16_000).unwrap(),
-    );
+    engine.on_chunk_ready(id, speech_frame());
     timeout(Duration::from_secs(3), answered)
         .await
         .unwrap()
@@ -339,6 +336,28 @@ async fn recordings_reuse_connection_over_sixty_seconds_and_preserve_repetitions
         assert_eq!(text, "重复。 重复。");
     }
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn local_vad_frames_do_not_restart_idle_deadlines() {
+    // While the next segment is unvoiced the worker wakes every 200 ms
+    // for PCM, dropping the idle future before either deadline can elapse.
+    let (listener, settings) = listen().await;
+    let (client, _server) = tokio::join!(
+        Connection::connect(&settings, None),
+        accept_session(&listener)
+    );
+    let mut connection = client.unwrap();
+    tokio::time::pause();
+    for _ in 0..200 {
+        let mut idle = std::pin::pin!(connection.idle());
+        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut idle) {
+            assert!(result.unwrap_err().to_string().contains("pong timeout"));
+            return;
+        }
+        tokio::time::advance(Duration::from_millis(200)).await;
+    }
+    panic!("local frames kept an unresponsive connection alive");
 }
 
 #[tokio::test]

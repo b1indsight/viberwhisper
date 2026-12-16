@@ -118,9 +118,10 @@ reader, and the network worker maintains one resampler per recording. The small 
 collects/downmixes input and notifies readiness; network and inference stay off the UI thread.
 
 The desktop worker skips leading frames that the shared energy check confirms are silent.
-It opens a connection only when it has audio to send. A silent tap can therefore finish
-without a service request. An inconclusive energy check retains the frame. From the first
-retained frame onward, all pauses and tails stay on the recording timeline.
+Each segment starts in a local buffer. A complete 50 ms window above the energy threshold
+and a positive VAD frame wholly inside that segment allow prefix creation and upload.
+The worker sends the buffered samples once, then streams subsequent slices including pauses.
+Only an approved segment can open or reconnect a desktop socket.
 
 Desktop `Recording` applies the shared pause-aware segmenter to 24 kHz PCM before appending
 each contiguous slice. After speech evidence, a pause cut requires at least 48,000 source
@@ -137,11 +138,10 @@ failure and stops recording on the next readiness event. Fault-triggered cancell
 already completed, validated segment text as a partial failure; explicit user cancellation
 suppresses it. Both discard the recording's memory updates. The existing fault reason distinguishes
 these cases without introducing another cancellation state. During response generation, subsequent
-frames queue locally. No unbounded server or client queue is assumed. Audio up to each segment's
-end is uploaded before commit; stop flushes the resampler and retains short voiced tails. Complete
-segments pass the energy gate, reuse settled streaming/tail evidence, and otherwise fall back to
-whole-segment VAD; silent segments clear the server buffer
-without generating text. Already-uploaded frames are not retrospectively normalized or removed.
+frames queue locally. Stop flushes the resampler and retains short voiced tails.
+For segments still buffered at a cut or stop, the worker checks energy and reuses settled
+streaming/tail evidence or runs whole-segment VAD before the first append. A failed final
+check reports an error without uploading the segment. Unvoiced segments are discarded locally.
 
 The service must accept `max_output_tokens=4096`, text item creation/acknowledgement, text delta/done
 events, cancellation and item deletion. Before the first audio append of every segment, the client
@@ -175,8 +175,7 @@ In live dictation a failed cleanup retires the connection. A validated result re
 confirmable. Invalid results still count as failed segments. A silent tail can finish locally
 after a disconnect, and subsequent speech opens a fresh socket without replaying prior segments.
 Offline conversion and explicit diagnostics propagate cleanup errors.
-Silent segments clear audio and delete their text item. Audio-free
-recordings create neither. Cancellation resolves pending item acknowledgements,
+Cancellation of an active upload resolves pending item acknowledgements,
 uses the same cleanup, and never replays an ambiguous audio commit. Reconnects declare full input
 with fresh IDs. Cache misses and shorter common prefixes do not change the input sent; text-item
 deletion makes no assumption about whether the server retains token-verified KV checkpoints.
@@ -197,8 +196,8 @@ retain original term spellings and displayed ranges with a single-use feedback h
 observations rebuilt from the final edited text and saves memory atomically. Dropping the handle,
 clearing or cancelling the preview discards the recording. The worker answers connection control
 traffic while awaiting feedback and processes the next recording only after feedback or discard.
-The connection persists across successful recordings and topics. While waiting for the first
-audible frame, the worker keeps one idle wait open. Local silence leaves the 25-second Ping
+The connection persists across successful recordings and topics. While waiting for speech
+in each segment, the socket retains its idle deadline. Local frames leave the 25-second Ping
 interval and the 10-second reply deadline running. An unresponsive socket is discarded while
 the worker keeps waiting for audio. A stale connection that fails during prefix setup before
 any audio upload reconnects once cleanly. Completed-response validation

@@ -42,7 +42,7 @@ pub use preprocess::prepare_for_transcription;
 #[cfg(feature = "dev-tools")]
 pub use recorder::replay_wav;
 pub use recorder::{AudioRecorder, RecorderStartOutcome, RecorderStopOutcome};
-pub(crate) use signal::{audible_pcm, contains_audible_window};
+pub(crate) use signal::{contains_audible_window, has_full_audible_window};
 pub use wav_file::WavChunkReader;
 
 /// A recording owns one resampler, including filter delay and the final partial input block.

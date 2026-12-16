@@ -35,8 +35,8 @@ stop arrived before the audio notification.
   Realtime also queues up to 300 frames of about 200 ms each. A full or
   disconnected frame channel fails the recording. Neither bound limits total duration.
 - **Speech filtering.** [Pause detection and VAD](audio.md) cut segments and
-  suppress silent or non-speech input. HTTP skips an excluded upload and
-  Realtime clears a non-speech segment. A successful empty transcript can
+  suppress silent or non-speech input. Both backends skip excluded uploads.
+  Realtime buffers each segment locally until speech is detected. A successful empty transcript can
   therefore close quietly. A failed in-recording WAV encode retains PCM until stop.
 - **HTTP.** The [worker](../../src/core/orchestrator.rs) can queue two chunks
   behind an active request. A full or closed queue fails that chunk. A failed
@@ -49,7 +49,7 @@ stop arrived before the audio notification.
   provisional text for an invalid matched completion and continues with the
   next segment. Earlier validated text survives. Decode/resampling errors,
   unrecovered disconnects, server errors, unexpected response IDs and other
-  protocol errors propagate as recording failures. Cleanup failures after silence or a
+  protocol errors propagate as recording failures. Cleanup failures after a
   completed response retire the socket and preserve validated text.
   The [transport](../../src/dictation/transport.rs)
   allows 10 seconds each for connection, configuration, sends and deletion,

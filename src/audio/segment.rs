@@ -140,6 +140,11 @@ impl Segmenter {
         cuts
     }
 
+    /// Only settled frames wholly inside the current segment can open a live upload.
+    pub(crate) fn open_segment_has_speech(&self) -> bool {
+        self.speech_seen
+    }
+
     /// Close a nonempty tail once. Its offset is zero because finish consumes no packet.
     pub(crate) fn finish(&mut self) -> Option<Cut> {
         let cut = (self.open_samples != 0).then(|| self.close(0, CutReason::Stop));
@@ -164,7 +169,12 @@ impl Segmenter {
     /// Known speech short-circuits the existence gate; only unfinished frames need inference.
     fn speech_evidence(&self) -> Option<bool> {
         let detector = self.detector.as_ref()?;
-        if self.speech_seen || self.open_samples as u64 * 1000 < u64::from(self.rate) * 32 {
+        if self.open_samples < super::vad::frame_samples(self.rate) {
+            // A short tail has no complete independent frame. Let each backend
+            // apply its short-input policy instead of claiming detected speech.
+            return None;
+        }
+        if self.speech_seen {
             tracing::debug!(
                 gate_path = "reuse",
                 samples = self.open_samples,

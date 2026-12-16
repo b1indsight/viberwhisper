@@ -9,7 +9,10 @@ use std::{
     collections::{HashSet, VecDeque},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
@@ -46,6 +49,12 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy)]
+enum IdleDeadline {
+    Ping(Instant),
+    Reply(Instant),
+}
+
 pub(super) enum SegmentOutcome {
     Valid(DictationResult),
     /// The server reached `response.done`, so the socket stays synchronized and
@@ -61,6 +70,7 @@ pub(super) struct Connection {
     segment: Option<Segment>,
     response_pending: Option<String>,
     pending_events: VecDeque<Value>,
+    idle_deadline: Option<IdleDeadline>,
     #[cfg(feature = "diagnostic-logs")]
     diagnostic_model: String,
     #[cfg(feature = "diagnostic-logs")]
@@ -105,6 +115,7 @@ impl Connection {
             segment: None,
             response_pending: None,
             pending_events: VecDeque::new(),
+            idle_deadline: None,
             #[cfg(feature = "diagnostic-logs")]
             diagnostic_model: settings.model.clone(),
             #[cfg(feature = "diagnostic-logs")]
@@ -205,21 +216,32 @@ impl Connection {
     }
 
     async fn idle_with(&mut self, ping_interval: Duration, pong_timeout: Duration) -> Result<()> {
+        // A locally buffered VAD candidate interrupts this future on every frame.
+        // Keep both deadlines on the socket until network activity or an upload.
         loop {
-            match timeout(ping_interval, self.read_idle_frame()).await {
-                Ok(result) => {
-                    result?;
-                }
-                Err(_) => {
+            let deadline = *self
+                .idle_deadline
+                .get_or_insert_with(|| IdleDeadline::Ping(Instant::now() + ping_interval));
+            match deadline {
+                IdleDeadline::Ping(at) => {
+                    if let Ok(result) = timeout_at(at, self.read_idle_frame()).await {
+                        result?;
+                        self.idle_deadline = None;
+                        continue;
+                    }
                     timeout(
                         pong_timeout,
                         self.socket.send(Message::Ping(Vec::new().into())),
                     )
                     .await
                     .context("Realtime idle ping send timeout")??;
-                    timeout(pong_timeout, self.read_idle_frame())
+                    self.idle_deadline = Some(IdleDeadline::Reply(Instant::now() + pong_timeout));
+                }
+                IdleDeadline::Reply(at) => {
+                    timeout_at(at, self.read_idle_frame())
                         .await
                         .context("Realtime idle pong timeout")??;
+                    self.idle_deadline = None;
                 }
             }
         }
@@ -264,8 +286,14 @@ impl Connection {
         }
     }
 
+    /// Local buffering alone does not start a segment on this connection.
+    pub(super) fn has_segment(&self) -> bool {
+        self.segment.is_some()
+    }
+
     /// Declare the exact model prefix before uploading any part of this segment.
     pub async fn begin(&mut self, stable: &StablePrefix, correlation: &str) -> Result<()> {
+        self.idle_deadline = None;
         ensure!(
             self.segment.is_none(),
             "previous Realtime segment has not been cleaned up"

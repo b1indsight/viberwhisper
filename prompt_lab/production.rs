@@ -31,6 +31,7 @@ impl Identity {
                     | "desktop-recognition-short-audio-v1"
                     | "desktop-recognition-reference-text-v1"
                     | "desktop-realtime-min-segment-v2"
+                    | "desktop-realtime-speech-gate-v3"
                     | "desktop-http-min-segment-v2"
             ) && [&self.config_sha256, &self.memory_sha256]
                 .into_iter()
@@ -118,7 +119,7 @@ impl Runner {
         settings.dictation.prompt_components = None;
         let identity = Identity {
             policy: if recognition.is_realtime() {
-                "desktop-realtime-min-segment-v2"
+                "desktop-realtime-speech-gate-v3"
             } else {
                 "desktop-http-min-segment-v2"
             }

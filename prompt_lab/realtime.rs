@@ -12,7 +12,7 @@ use viberwhisper::development::{
     SegmentTrace, Snapshot, TermKind, valid_label, valid_term,
 };
 
-pub(super) const POLICY: &str = "realtime-context-memory-v5";
+pub(super) const POLICY: &str = "realtime-context-memory-v6";
 const CASES_SCHEMA_VERSION: u32 = 2;
 
 fn validate_cases_version(version: Option<u64>) -> Result<()> {
@@ -29,7 +29,9 @@ pub(super) fn validate_report_version(
     cases_schema: Option<u64>,
 ) -> Result<()> {
     ensure!(
-        policy == Some(POLICY),
+        // v5 traces retain the same schema. Comparisons still require the
+        // current policy because v6 gates audio before the first upload.
+        matches!(policy, Some(POLICY | "realtime-context-memory-v5")),
         "unsupported Realtime report policy {policy:?}; expected {POLICY}; migrate Realtime cases to schema {CASES_SCHEMA_VERSION} and rerun evaluation instead of rescoring old reports"
     );
     validate_cases_version(cases_schema)

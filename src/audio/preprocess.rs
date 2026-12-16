@@ -1,4 +1,4 @@
-//! Shared upload preparation. Source WAVs remain immutable and failures preserve upload.
+//! Shared upload preparation with separate Realtime and HTTP fallback policies.
 
 use std::io::Cursor;
 
@@ -8,12 +8,19 @@ use tracing::{info, warn};
 
 use super::{MAX_CHUNK_SIZE_BYTES, WavChunk, contains_audible_window, vad};
 
-/// Classifies a complete streamed segment without changing already uploaded gain or timing.
+/// Check a sealed Realtime segment when streaming analysis has not opened the upload.
 pub(crate) fn contains_speech_for_dictation(chunk: &WavChunk) -> Result<bool> {
     if !contains_audible_window(chunk)? {
         return Ok(false);
     }
-    let pcm = DecodedWav::read(chunk)?;
+    let mut pcm = DecodedWav::read(chunk)?;
+    // The shared short-input policy conservatively accepts less than one VAD
+    // frame. Realtime needs an actual prediction even for a stop-time click.
+    let minimum = vad::frame_samples(pcm.spec.sample_rate) * usize::from(pcm.spec.channels);
+    if pcm.samples.len() < minimum {
+        pcm.samples.resize(minimum, 0.0);
+        return vad::contains_speech(&pcm);
+    }
     chunk.speech.map_or_else(|| vad::contains_speech(&pcm), Ok)
 }
 

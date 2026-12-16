@@ -205,7 +205,7 @@ fn ordinary_metadata_records_short_policy_but_literal_overrides_and_http_do_not(
     assert_eq!(runner.stt.prompt, Some(document.dictation.prompt()));
     assert_eq!(runner.stt.short_prompt, document.dictation.short_prompt());
     assert!(runner.stt.short_prompt.is_some());
-    assert_eq!(runner.identity.policy, "desktop-realtime-min-segment-v2");
+    assert_eq!(runner.identity.policy, "desktop-realtime-speech-gate-v3");
     drop(runner);
     for prompt in ["candidate", ""] {
         let runner = Runner::new(&document, Some(prompt.into()), None).unwrap();

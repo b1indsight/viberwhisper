@@ -17,6 +17,11 @@ const FRAME: usize = 512;
 const CONTEXT: usize = 64;
 pub(super) const SPEECH_THRESHOLD: f32 = 0.2;
 
+/// Source samples per channel needed for one complete inference frame.
+pub(super) fn frame_samples(rate: u32) -> usize {
+    (u64::from(rate) * FRAME as u64).div_ceil(SAMPLE_RATE as u64) as usize
+}
+
 /// An analysis frame's source interval, independent of when resampling returns it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FrameScore {
