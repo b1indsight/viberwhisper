@@ -1,5 +1,5 @@
 use super::*;
-use crate::prompt_lab::{
+use crate::{
     CaptureTranscription, DatasetStore, EvaluationReport, EvaluationRequest, ProperNounAnnotation,
     RunStatus, Thresholds, evaluate_production,
 };
@@ -104,20 +104,22 @@ fn service(count: usize, fail_last: bool) -> Service {
     }
 }
 
-fn document(url: &str) -> ConfigDocument {
-    let mut document: ConfigDocument =
+fn document(url: &str, cleanup: bool) -> ConfigDocument {
+    let mut example: Value =
         serde_json::from_str(include_str!("../../config.example.json")).unwrap();
-    document.inference.api.transcription.api_url = format!("{url}/stt");
-    document.inference.api.transcription.model = "audio-fixture".into();
+    example["post_process"]["enabled"] = json!(cleanup);
+    example["post_process"]["preheat_enabled"] = json!(false);
+    let api = &mut example["inference"]["api"];
+    api["transcription"]["api_url"] = json!(format!("{url}/stt"));
+    api["transcription"]["model"] = json!("audio-fixture");
+    api["post_process"]["api_url"] = json!(format!("{url}/cleanup"));
+    api["post_process"]["model"] = json!("text-fixture");
+    let mut document: ConfigDocument = serde_json::from_value(example).unwrap();
     document.transcription.prompt = Some("main audio instructions".into());
     document.transcription.temperature = 0.25;
-    document.post_process.enabled = true;
-    document.post_process.preheat_enabled = false;
-    document.inference.api.post_process.api_url = Some(format!("{url}/cleanup"));
-    document.inference.api.post_process.model = Some("text-fixture".into());
-    document.dictation.memory.long_term = vec![crate::dictation::config::LongTerm {
+    document.dictation.memory.long_term = vec![viberwhisper::development::LongTerm {
         context: "项目".into(),
-        kind: crate::dictation::config::TermKind::ProperNoun,
+        kind: viberwhisper::development::TermKind::ProperNoun,
         text: "ConfiguredPersonalSentinel".into(),
     }];
     document
@@ -198,8 +200,6 @@ fn ordinary_metadata_records_short_policy_but_literal_overrides_and_http_do_not(
     // explicit prompt-file/no-prompt candidates must never inherit default short examples.
     let mut document: ConfigDocument =
         serde_json::from_str(include_str!("../../config.example.json")).unwrap();
-    document.post_process.enabled = false;
-    document.post_process.preheat_enabled = false;
     document.dictation.enabled = true;
     let runner = Runner::new(&document, None, None).unwrap();
     assert_eq!(runner.stt.prompt, Some(document.dictation.prompt()));
@@ -242,8 +242,7 @@ fn no_prompt_is_saved_before_http_recognition_without_touching_canonical_config(
         requests,
         server,
     } = service(1, false);
-    let mut document = document(&url);
-    document.post_process.enabled = false;
+    let document = document(&url, false);
     let canonical = ConfigStore::at(directory.path().join("canonical.json"));
     canonical.save(&document).unwrap();
     let bytes = std::fs::read(canonical.path()).unwrap();
@@ -287,7 +286,7 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
         requests,
         server,
     } = service(8, false);
-    let document = document(&url);
+    let document = document(&url, true);
     let main_memory = directory.path().join("main-memory.json");
     std::fs::copy(&source, &main_memory).unwrap();
     let config = ListenerConfig::from_config(&document).unwrap();
@@ -307,7 +306,7 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
     for id in 1..=2 {
         let id = SessionId(id);
         main.start_session(id).unwrap();
-        crate::audio::replay_wav(
+        viberwhisper::development::replay_wav(
             &audio,
             id,
             false,
@@ -350,7 +349,7 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
     assert_eq!(report.status, RunStatus::AwaitingAgentReview);
     assert_eq!(
         report.samples[0].wer.as_ref().unwrap().wer_percent,
-        crate::prompt_lab::score_wer(REFERENCE, FINAL).wer_percent
+        crate::score_wer(REFERENCE, FINAL).wer_percent
     );
     assert!(EvaluationReport::read(&output).is_ok());
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
@@ -433,7 +432,7 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
         .unwrap(),
     )
     .unwrap();
-    let complete = crate::prompt_lab::apply_review(&output, &review).unwrap();
+    let complete = crate::apply_review(&output, &review).unwrap();
     let runner = Runner::new(&document, None, Some(source.clone())).unwrap();
     for variant in 0..5 {
         let mut prior = complete.clone();
@@ -494,7 +493,7 @@ fn partial_audio_retains_main_final_but_cannot_be_reviewed_or_learned() {
         requests,
         server,
     } = service(2, true);
-    let runner = Runner::new(&document(&url), None, None).unwrap();
+    let runner = Runner::new(&document(&url, true), None, None).unwrap();
     let memory = runner._directory.path().join("dictation-memory.json");
     let initial = std::fs::read(&memory).unwrap();
     let path = directory.path().join("partial.json");
@@ -519,7 +518,7 @@ fn partial_audio_retains_main_final_but_cannot_be_reviewed_or_learned() {
             .unwrap()
             .contains("private-provider-body")
     );
-    assert!(crate::prompt_lab::apply_review(&path, &directory.path().join("absent.json")).is_err());
+    assert!(crate::apply_review(&path, &directory.path().join("absent.json")).is_err());
 }
 
 #[test]
@@ -543,9 +542,9 @@ fn memory_copy_preserves_hidden_state_and_uses_production_recovery() {
     }
     std::fs::write(&source, serde_json::to_vec(&stored).unwrap()).unwrap();
     let destination = directory.path().join("copy.json");
-    let settings = document("http://unused.invalid").dictation.memory;
+    let settings = document("http://unused.invalid", true).dictation.memory;
     let at = super::super::regression::unix_time_ms().unwrap() / 1000;
-    crate::dictation::copy_memory(
+    viberwhisper::development::copy_memory(
         Some(source.clone()),
         destination.clone(),
         settings.clone(),
@@ -562,8 +561,13 @@ fn memory_copy_preserves_hidden_state_and_uses_production_recovery() {
         std::fs::write(&source, "broken private memory").unwrap();
         let mut settings = settings.clone();
         settings.enabled = !disabled;
-        crate::dictation::copy_memory(Some(source.clone()), destination.clone(), settings, at)
-            .unwrap();
+        viberwhisper::development::copy_memory(
+            Some(source.clone()),
+            destination.clone(),
+            settings,
+            at,
+        )
+        .unwrap();
         let copied: Value = serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
         assert_eq!(copied["observations"], json!([]));
         assert_eq!(copied["corrections"], json!([]));
@@ -671,11 +675,13 @@ fn ordinary_realtime_keeps_main_protocol_memory_and_one_connection() {
     seed(&source);
     let bytes = std::fs::read(&source).unwrap();
     let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
-    let mut document = document("http://unused.invalid");
+    let mut document = document("http://unused.invalid", true);
     document.dictation.enabled = true;
     document.dictation.url = url;
     document.dictation.prompt = Some("saved integrated instructions".into());
-    document.inference.api.post_process.api_url = Some("unused invalid URL".into());
+    let mut example = serde_json::to_value(document).unwrap();
+    example["inference"]["api"]["post_process"]["api_url"] = json!("unused invalid URL");
+    let document = serde_json::from_value(example).unwrap();
     let runner = Runner::new(
         &document,
         Some("candidate integrated instructions".into()),

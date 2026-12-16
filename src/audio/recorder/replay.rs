@@ -15,7 +15,7 @@ use crate::session::SessionId;
 /// Replays saved PCM at 1x through one production recording, without capture gain or device access.
 /// `streaming` selects Realtime frames; otherwise the live HTTP pause-aware policy is used.
 /// The callback must enqueue without waiting for ASR, just like live chunk delivery.
-pub(crate) fn replay_wav(
+pub fn replay_wav(
     path: &Path,
     session_id: SessionId,
     streaming: bool,
@@ -403,6 +403,19 @@ mod tests {
 
     #[test]
     fn wav_replay_cancellation_interrupts_the_cadence_without_flushing_tail() {
+        // Cancellation may arrive before a queued recording opens its input file.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = replay_wav(
+            Path::new("missing.wav"),
+            SessionId(41),
+            true,
+            &cancelled,
+            |_| panic!("unexpected audio"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancel"));
+
         let pcm = vec![291; 3200 * 2 + 317];
         let wav = encode_i16_wav(&pcm, 16_000).unwrap();
         let cancelled = CancellationToken::new();

@@ -3,21 +3,20 @@ use std::io::{BufWriter, Cursor};
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 use super::dataset::{CaptureTranscription, DatasetError, DatasetStore, SampleReservation};
-use crate::audio::WavChunk;
-use crate::session::SessionId;
+use crate::SttSnapshot;
+use viberwhisper::development::{
+    RecordingFinalizer, RecordingSink, SessionError, SessionId, WavChunk,
+};
 
 #[derive(Debug)]
-pub(crate) enum CaptureError {
+enum CaptureError {
     Dataset(DatasetError),
     Io(std::io::Error),
     Wav(hound::Error),
-    Clock(SystemTimeError),
-    TimestampOverflow,
     ActiveSession(SessionId),
     NoActiveSession(SessionId),
     SessionMismatch {
@@ -40,8 +39,6 @@ impl fmt::Display for CaptureError {
             Self::Dataset(error) => write!(formatter, "{error}"),
             Self::Io(error) => write!(formatter, "capture I/O failed: {error}"),
             Self::Wav(error) => write!(formatter, "capture WAV failed: {error}"),
-            Self::Clock(error) => write!(formatter, "capture clock failed: {error}"),
-            Self::TimestampOverflow => formatter.write_str("capture timestamp is too large"),
             Self::ActiveSession(session_id) => {
                 write!(
                     formatter,
@@ -81,7 +78,6 @@ impl std::error::Error for CaptureError {
             Self::Dataset(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Wav(error) => Some(error),
-            Self::Clock(error) => Some(error),
             _ => None,
         }
     }
@@ -109,17 +105,19 @@ impl From<hound::Error> for CaptureError {
 pub(crate) struct PromptLabCapture {
     store: Arc<DatasetStore>,
     active: Option<CaptureSession>,
+    stt: SttSnapshot,
 }
 
 impl PromptLabCapture {
-    pub(crate) fn new(store: Arc<DatasetStore>) -> Self {
+    pub(crate) fn new(store: Arc<DatasetStore>, stt: SttSnapshot) -> Self {
         Self {
             store,
             active: None,
+            stt,
         }
     }
 
-    pub(crate) fn start(
+    fn start_at(
         &mut self,
         session_id: SessionId,
         created_at_unix_ms: u64,
@@ -143,40 +141,7 @@ impl PromptLabCapture {
         Ok(())
     }
 
-    pub(crate) fn start_now(&mut self, session_id: SessionId) -> Result<(), CaptureError> {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(CaptureError::Clock)?;
-        let created_at_unix_ms =
-            u64::try_from(elapsed.as_millis()).map_err(|_| CaptureError::TimestampOverflow)?;
-        self.start(session_id, created_at_unix_ms)
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        session_id: SessionId,
-        chunk: WavChunk,
-    ) -> Result<(), CaptureError> {
-        let active = self
-            .active
-            .as_mut()
-            .ok_or(CaptureError::NoActiveSession(session_id))?;
-        if active.session_id != session_id {
-            return Err(CaptureError::SessionMismatch {
-                requested: session_id,
-                active: active.session_id,
-            });
-        }
-        let sender = active
-            .sender
-            .as_ref()
-            .ok_or(CaptureError::WorkerClosed(session_id))?;
-        sender
-            .send(chunk)
-            .map_err(|_| CaptureError::WorkerClosed(session_id))
-    }
-
-    pub(crate) fn take(&mut self, session_id: SessionId) -> Result<CaptureSession, CaptureError> {
+    fn take(&mut self, session_id: SessionId) -> Result<CaptureSession, CaptureError> {
         let active = self
             .active
             .as_ref()
@@ -189,8 +154,37 @@ impl PromptLabCapture {
         }
         Ok(self.active.take().expect("active capture was checked"))
     }
+}
 
-    pub(crate) fn cancel(&mut self, session_id: SessionId) {
+impl RecordingSink for PromptLabCapture {
+    fn start(&mut self, session_id: SessionId) -> anyhow::Result<()> {
+        self.start_at(session_id, crate::dataset::unix_time_ms()?)?;
+        Ok(())
+    }
+
+    fn push(&mut self, session_id: SessionId, chunk: WavChunk) -> anyhow::Result<()> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or(CaptureError::NoActiveSession(session_id))?;
+        if active.session_id != session_id {
+            return Err(CaptureError::SessionMismatch {
+                requested: session_id,
+                active: active.session_id,
+            }
+            .into());
+        }
+        let sender = active
+            .sender
+            .as_ref()
+            .ok_or(CaptureError::WorkerClosed(session_id))?;
+        sender
+            .send(chunk)
+            .map_err(|_| CaptureError::WorkerClosed(session_id))?;
+        Ok(())
+    }
+
+    fn cancel(&mut self, session_id: SessionId) {
         if self
             .active
             .as_ref()
@@ -199,10 +193,48 @@ impl PromptLabCapture {
             self.active.take();
         }
     }
+
+    fn take_finalizer(&mut self, id: SessionId) -> RecordingFinalizer {
+        let session = self.take(id);
+        let stt = self.stt.clone();
+        Box::new(move |result| {
+            let transcription = capture_transcription(result, stt);
+            if let Err(error) = session.and_then(|session| session.finish(transcription)) {
+                tracing::error!(session_id = id.0, %error, "Failed to finalize prompt-lab capture");
+            }
+        })
+    }
+}
+
+fn capture_transcription(
+    result: Result<String, SessionError>,
+    stt: SttSnapshot,
+) -> CaptureTranscription {
+    match result {
+        Ok(text) if text.is_empty() => CaptureTranscription::failed("STT returned empty text", stt),
+        Ok(text) => CaptureTranscription::success(text, stt),
+        Err(error) => {
+            let partial_text = match &error {
+                SessionError::PartialFailure { partial_text, .. }
+                | SessionError::InputFailure { partial_text, .. }
+                | SessionError::ConvergenceTimeout { partial_text, .. }
+                    if !partial_text.is_empty() =>
+                {
+                    Some(partial_text.clone())
+                }
+                _ => None,
+            };
+            let message = error.to_string();
+            match partial_text {
+                Some(text) => CaptureTranscription::partial(text, message, stt),
+                None => CaptureTranscription::failed(message, stt),
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct CaptureSession {
+struct CaptureSession {
     session_id: SessionId,
     store: Arc<DatasetStore>,
     reservation: SampleReservation,
@@ -210,18 +242,8 @@ pub(crate) struct CaptureSession {
     worker: JoinHandle<Result<(), CaptureError>>,
 }
 
-#[derive(Debug)]
-pub(crate) struct CapturedSample {
-    pub(crate) id: String,
-    pub(crate) audio_path: std::path::PathBuf,
-    pub(crate) sidecar_path: std::path::PathBuf,
-}
-
 impl CaptureSession {
-    pub(crate) fn finish(
-        mut self,
-        transcription: CaptureTranscription,
-    ) -> Result<CapturedSample, CaptureError> {
+    fn finish(mut self, transcription: CaptureTranscription) -> Result<(), CaptureError> {
         self.sender.take();
         self.worker
             .join()
@@ -229,11 +251,13 @@ impl CaptureSession {
         let sample = self
             .store
             .complete_capture(self.reservation, transcription)?;
-        Ok(CapturedSample {
-            audio_path: self.store.root().join(&sample.audio.path),
-            sidecar_path: self.store.samples_dir().join(format!("{}.json", sample.id)),
-            id: sample.id,
-        })
+        tracing::info!(
+            sample_id = %sample.id,
+            audio_path = %self.store.root().join(&sample.audio.path).display(),
+            sidecar_path = %self.store.samples_dir().join(format!("{}.json", sample.id)).display(),
+            "Prompt-lab sample captured"
+        );
+        Ok(())
     }
 }
 
@@ -280,8 +304,46 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::audio::chunk::encode_i16_wav;
-    use crate::prompt_lab::{CaptureTranscription, DatasetStore, SttSnapshot};
+    use crate::{CaptureTranscription, DatasetStore, SttSnapshot};
+    use viberwhisper::development::encode_i16_wav;
+
+    use viberwhisper::development::TranscribeError;
+
+    #[test]
+    fn capture_transcription_preserves_raw_success_without_post_processing() {
+        let result = capture_transcription(Ok(" 原始转写 ".to_string()), snapshot());
+
+        assert_eq!(result.text.as_deref(), Some(" 原始转写 "));
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    fn capture_transcription_keeps_partial_text_and_failure_details() {
+        let result = capture_transcription(
+            Err(SessionError::PartialFailure {
+                errors: vec![(0, TranscribeError::Network("request failed".to_string()))],
+                partial_text: "部分结果".to_string(),
+            }),
+            snapshot(),
+        );
+
+        assert_eq!(result.text.as_deref(), Some("部分结果"));
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("1 chunk(s) failed")
+        );
+    }
+
+    #[test]
+    fn capture_transcription_records_empty_success_as_failure() {
+        let result = capture_transcription(Ok(String::new()), snapshot());
+
+        assert!(result.text.is_none());
+        assert_eq!(result.error.as_deref(), Some("STT returned empty text"));
+    }
 
     fn snapshot() -> SttSnapshot {
         SttSnapshot {
@@ -299,8 +361,11 @@ mod tests {
     fn archives_all_session_chunks_into_one_sample_wav() {
         let directory = tempdir().unwrap();
         let store = Arc::new(DatasetStore::open_or_create(directory.path().join("lab")).unwrap());
-        let mut capture = PromptLabCapture::new(store.clone());
-        capture.start(SessionId(7), 42).unwrap();
+        // Exercise the same sink interface as the desktop event loop, including the
+        // handoff from the last chunk to a worker that receives the raw STT result.
+        let mut capture: Box<dyn RecordingSink> =
+            Box::new(PromptLabCapture::new(store.clone(), snapshot()));
+        capture.start(SessionId(7)).unwrap();
         capture
             .push(SessionId(7), encode_i16_wav(&[1, 2], 16_000).unwrap())
             .unwrap();
@@ -308,12 +373,14 @@ mod tests {
             .push(SessionId(7), encode_i16_wav(&[3, 4], 16_000).unwrap())
             .unwrap();
 
-        let session = capture.take(SessionId(7)).unwrap();
-        let sample = session
-            .finish(CaptureTranscription::success("结果", snapshot()))
-            .unwrap();
-
-        let bytes = std::fs::read(&sample.audio_path).unwrap();
+        let finalize = capture.take_finalizer(SessionId(7));
+        finalize(Ok("结果".into()));
+        let records = store.list_samples(None).unwrap();
+        assert_eq!(records.len(), 1);
+        let sample = &records[0];
+        assert_eq!(sample.capture.transcription.text.as_deref(), Some("结果"));
+        assert_eq!(sample.capture.transcription.stt.prompt, snapshot().prompt);
+        let bytes = std::fs::read(store.root().join(&sample.audio.path)).unwrap();
         let samples = WavReader::new(Cursor::new(bytes))
             .unwrap()
             .samples::<i16>()
@@ -326,8 +393,8 @@ mod tests {
     fn rejects_chunks_and_take_for_another_session() {
         let directory = tempdir().unwrap();
         let store = Arc::new(DatasetStore::open_or_create(directory.path().join("lab")).unwrap());
-        let mut capture = PromptLabCapture::new(store);
-        capture.start(SessionId(7), 42).unwrap();
+        let mut capture = PromptLabCapture::new(store, snapshot());
+        capture.start_at(SessionId(7), 42).unwrap();
 
         assert!(
             capture
@@ -349,8 +416,8 @@ mod tests {
     fn empty_archive_cannot_publish_a_sample() {
         let directory = tempdir().unwrap();
         let store = Arc::new(DatasetStore::open_or_create(directory.path().join("lab")).unwrap());
-        let mut capture = PromptLabCapture::new(store);
-        capture.start(SessionId(7), 42).unwrap();
+        let mut capture = PromptLabCapture::new(store, snapshot());
+        capture.start_at(SessionId(7), 42).unwrap();
 
         let error = capture
             .take(SessionId(7))

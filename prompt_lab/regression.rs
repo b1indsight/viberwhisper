@@ -11,8 +11,8 @@ use super::{
     DatasetStore, ProperNounAnnotation, ProperNounScore, ScoringDataset, SttSnapshot, WerScore,
     score_proper_nouns, score_wer,
 };
-use crate::audio::WavChunkReader;
-use crate::transcriber::Transcriber;
+use viberwhisper::development::Transcriber;
+use viberwhisper::development::WavChunkReader;
 
 pub(crate) const REPORT_SCHEMA_VERSION: u32 = 2;
 pub(crate) const SCORING_POLICY_VERSION: &str = "stt-prompt-scoring-v2";
@@ -451,7 +451,7 @@ impl EvaluationReport {
                     "Realtime report requires a WebSocket endpoint".into(),
                 ));
             }
-            if self.stt.input_layout.as_deref() != Some(crate::dictation::INPUT_LAYOUT) {
+            if self.stt.input_layout.as_deref() != Some(viberwhisper::development::INPUT_LAYOUT) {
                 return Err(RegressionError::Invalid(
                     "Realtime policy and input layout differ".into(),
                 ));
@@ -828,7 +828,7 @@ fn evaluate_with(
             || request.stt.model != run.settings.model
             || request.stt.prompt.as_deref() != Some(run.settings.prompt().as_str())
             || request.stt.short_prompt != run.settings.short_prompt()
-            || request.stt.input_layout.as_deref() != Some(crate::dictation::INPUT_LAYOUT)
+            || request.stt.input_layout.as_deref() != Some(viberwhisper::development::INPUT_LAYOUT)
         {
             return Err(RegressionError::Invalid(
                 "Realtime settings differ from recorded STT metadata".into(),
@@ -1049,7 +1049,8 @@ fn validate_stt(stt: &SttSnapshot) -> Result<()> {
         ));
     }
     if let Some(layout) = &stt.input_layout
-        && (layout != crate::dictation::INPUT_LAYOUT || !matches!(endpoint.scheme(), "ws" | "wss"))
+        && (layout != viberwhisper::development::INPUT_LAYOUT
+            || !matches!(endpoint.scheme(), "ws" | "wss"))
     {
         return Err(RegressionError::Invalid(
             "STT input layout is invalid for this endpoint".into(),
@@ -1110,7 +1111,7 @@ fn transcribe_sample(
     if texts.is_empty() {
         return Err("WAV produced no transcribable chunks".to_string());
     }
-    let text = crate::text::merge_texts(&texts, language);
+    let text = viberwhisper::development::merge_texts(&texts, language);
     if text.is_empty() {
         Err("STT returned empty text".to_string())
     } else {
@@ -1274,10 +1275,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::core::config::ConfigDocument;
-    use crate::prompt_lab::apply_review;
-    use crate::prompt_lab::{CaptureTranscription, ProperNounAnnotation};
-    use crate::transcriber::{TranscribeError, Transcriber};
+    use crate::apply_review;
+    use crate::{CaptureTranscription, ProperNounAnnotation};
+    use viberwhisper::development::ConfigDocument;
+    use viberwhisper::development::{TranscribeError, Transcriber};
 
     struct SequenceTranscriber(Mutex<VecDeque<std::result::Result<String, TranscribeError>>>);
 
@@ -1292,7 +1293,7 @@ mod tests {
     impl Transcriber for SequenceTranscriber {
         fn transcribe(
             &self,
-            _chunk: &crate::audio::WavChunk,
+            _chunk: &viberwhisper::development::WavChunk,
         ) -> std::result::Result<String, TranscribeError> {
             self.0
                 .lock()
@@ -1598,8 +1599,8 @@ mod tests {
             next.stt.model = settings.model.clone();
             next.stt.prompt = Some(settings.prompt());
             next.stt.short_prompt = short.map(str::to_owned);
-            next.stt.input_layout = Some(crate::dictation::INPUT_LAYOUT.into());
-            next.realtime = Some(crate::prompt_lab::realtime::RealtimeRun {
+            next.stt.input_layout = Some(viberwhisper::development::INPUT_LAYOUT.into());
+            next.realtime = Some(crate::realtime::RealtimeRun {
                 cases: serde_json::from_value(serde_json::json!({
                     "schema_version":2,
                     "cases":[{"id":"case", "at":100, "steps":[{"sample_id":"sample-1-1"}]}]
@@ -1615,7 +1616,7 @@ mod tests {
 
     #[test]
     fn realtime_report_replays_checks_and_blocks_completion_targets_on_metadata_failure() {
-        use crate::prompt_lab::realtime::{RealtimeCases, RealtimeReport, StepResult};
+        use crate::realtime::{RealtimeCases, RealtimeReport, StepResult};
         let directory = tempdir().unwrap();
         let store = DatasetStore::open_or_create(directory.path().join("dataset")).unwrap();
         add_ready_sample(&store, 1, "使用 Codex", "Codex");
@@ -1634,8 +1635,8 @@ mod tests {
             }]}]
         }))
         .unwrap();
-        let empty = crate::dictation::Snapshot { contexts: vec![] };
-        let segments = vec![crate::dictation::SegmentTrace {
+        let empty = viberwhisper::development::Snapshot { contexts: vec![] };
+        let segments = vec![viberwhisper::development::SegmentTrace {
             source_samples: 24_000,
             prompt_input: Some(
                 serde_json::from_value(serde_json::json!({
@@ -1653,7 +1654,7 @@ mod tests {
             .expect
             .check(&empty, &segments, &empty, "使用 Codex");
         report.stt.endpoint = "ws://localhost/v1/realtime".into();
-        report.stt.input_layout = Some(crate::dictation::INPUT_LAYOUT.into());
+        report.stt.input_layout = Some(viberwhisper::development::INPUT_LAYOUT.into());
         report.realtime = Some(RealtimeReport {
             policy_version: super::super::realtime::POLICY.into(),
             cases_sha256: cases.digest().unwrap(),
@@ -1715,7 +1716,7 @@ mod tests {
         fs::write(&output, serde_json::to_vec(&report).unwrap()).unwrap();
         let review_path = directory.path().join("review.json");
         write_review(&review_path, &report.run_id, 100, false);
-        let complete = crate::prompt_lab::review::apply_review(&output, &review_path).unwrap();
+        let complete = crate::review::apply_review(&output, &review_path).unwrap();
         assert_eq!(complete.status, RunStatus::Complete);
         assert_eq!(complete.meets_targets, Some(false));
         complete.validate_contract().unwrap();
@@ -1724,10 +1725,10 @@ mod tests {
         legacy.realtime.as_mut().unwrap().policy_version = "realtime-context-memory-v4".into();
         let mut next = request(directory.path().join("next.json"));
         next.stt = complete.stt.clone();
-        next.stt.input_layout = Some(crate::dictation::INPUT_LAYOUT.into());
-        next.realtime = Some(crate::prompt_lab::realtime::RealtimeRun {
+        next.stt.input_layout = Some(viberwhisper::development::INPUT_LAYOUT.into());
+        next.realtime = Some(crate::realtime::RealtimeRun {
             cases: complete.realtime.unwrap().cases,
-            settings: crate::dictation::config::DictationConfig {
+            settings: viberwhisper::development::DictationConfig {
                 url: next.stt.endpoint.clone(),
                 model: next.stt.model.clone(),
                 prompt: next.stt.prompt.clone(),

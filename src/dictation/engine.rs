@@ -394,6 +394,7 @@ pub(super) struct Recording {
     segment_errors: Vec<(usize, String)>,
     isolate_segment_failures: bool,
     index: usize,
+    #[cfg(any(test, feature = "dev-tools"))]
     evaluation: Option<(u64, Vec<super::evaluation::SegmentTrace>)>,
     stable: Option<super::memory::StablePrefix>,
     progress: Option<(Progress, Option<String>)>,
@@ -424,12 +425,14 @@ impl Recording {
             segment_errors: Vec::new(),
             isolate_segment_failures: false,
             index: 0,
+            #[cfg(any(test, feature = "dev-tools"))]
             evaluation: None,
             stable: None,
             progress: None,
         }
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(super) fn for_evaluation(id: String, at: u64) -> Self {
         let mut recording = Self::new(Segmentation::Fixed);
         recording.id = id;
@@ -437,6 +440,7 @@ impl Recording {
         recording
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(super) fn traces(&self) -> Vec<super::evaluation::SegmentTrace> {
         self.evaluation
             .as_ref()
@@ -607,11 +611,14 @@ impl Recording {
                 .append(&vec![0; 2400 - self.segment.len()])
                 .await?;
         }
+        #[cfg(any(test, feature = "dev-tools"))]
         let at = self
             .evaluation
             .as_ref()
             .map(|(at, _)| *at)
             .unwrap_or_else(now);
+        #[cfg(not(any(test, feature = "dev-tools")))]
+        let at = now();
         let input = memory
             .prompt_input(
                 self.stable.as_ref().expect("uploaded audio has a prefix"),
@@ -660,6 +667,7 @@ impl Recording {
             final_chars = result.text.chars().count(),
             "Dictation completed"
         );
+        #[cfg(any(test, feature = "dev-tools"))]
         if let Some((_, traces)) = &mut self.evaluation {
             traces.push(super::evaluation::SegmentTrace {
                 index: self.index,

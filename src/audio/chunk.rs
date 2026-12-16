@@ -68,7 +68,7 @@ impl WavChunk {
         self.wav_bytes.len()
     }
 
-    pub(crate) fn shared_bytes(&self) -> Arc<[u8]> {
+    pub fn shared_bytes(&self) -> Arc<[u8]> {
         Arc::clone(&self.wav_bytes)
     }
 }
@@ -91,7 +91,7 @@ pub(crate) fn max_frames_per_chunk(output_spec: WavSpec) -> Result<u64, ChunkErr
     Ok(duration_capacity.min(size_capacity))
 }
 
-pub(crate) fn encode_i16_wav(samples: &[i16], sample_rate: u32) -> Result<WavChunk, ChunkError> {
+pub fn encode_i16_wav(samples: &[i16], sample_rate: u32) -> Result<WavChunk, ChunkError> {
     let spec = WavSpec {
         channels: 1,
         sample_rate,

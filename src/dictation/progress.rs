@@ -14,10 +14,10 @@ struct State {
 /// A recording-scoped progress mailbox. Closing rejects late snapshots; cancellation
 /// also interrupts recognition after its result receiver has left the orchestrator.
 #[derive(Clone)]
-pub(crate) struct Progress {
+pub struct Progress {
     state: Arc<Mutex<State>>,
     notify: Arc<dyn Fn() + Send + Sync>,
-    pub(crate) cancelled: CancellationToken,
+    pub cancelled: CancellationToken,
 }
 
 impl Progress {

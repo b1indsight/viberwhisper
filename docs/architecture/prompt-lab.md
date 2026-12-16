@@ -13,7 +13,8 @@ One prompt-lab process owns a dataset at a time.
 
 ```text
 prompt_lab/
-  mod.rs           — module declarations and exports
+  Cargo.toml       — standalone, unpublished development package
+  main.rs          — command-line entry point and logging
   cli.rs           — prompt-lab subcommands and arguments
   command.rs       — CLI/config/backend assembly
   capture.rs       — session-owned archive worker and sample publication
@@ -25,8 +26,15 @@ prompt_lab/
   review.rs        — coding-agent input identity/coverage validation and report completion
 ```
 
-The library loads the repository-level `prompt_lab/mod.rs` from `src/lib.rs` via `#[path]`.
-This keeps `crate::prompt_lab` in the same crate as the desktop recognition code it exercises.
+The standalone `prompt-lab` binary depends on the application library through a local Cargo
+dependency with the `dev-tools` feature. The desktop package builds independently of this
+directory. Its CLI exposes only setup, configuration and conversion. Run
+`cargo run --locked --manifest-path prompt_lab/Cargo.toml -- --help` from the repository root.
+
+The library's opt-in `development` module exposes recording, replay and recognition APIs.
+For `record`, the tool supplies a `RecordingSink` that owns dataset storage and detaches a
+finalizer for each stopped session. The native listener hands it the raw recognition result
+on a worker thread. All sample, scoring and report formats belong to the tool.
 
 The domain modules contain no winit or native platform types. Ordinary evaluation prepares and
 reloads its isolated configuration before resolving `ListenerConfig`, constructs the same
@@ -159,7 +167,7 @@ Cases reset connection and memory; steps reuse them and learn only from successf
 ```
 
 Replace the ID and assertions with the actual recording's requirements and include all ready IDs.
-A [two-step fixture](../../tests/fixtures/prompt-lab/realtime-cases.json) illustrates seeded history,
+A [two-step fixture](../../prompt_lab/fixtures/realtime-cases.json) illustrates seeded history,
 learning support and expiration; replace its `first`/`second` IDs before running against your dataset.
 `seed.observations` entries have `recording`, `segment`, `at`, `context`, `text`, `terms` (the same
 shape as long-term terms). Seed recording names cannot begin with `sample:`. Future timestamps,

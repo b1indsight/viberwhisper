@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 /// Saved instruction components, composed without defaults or interpolation.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PromptComponents {
+pub struct PromptComponents {
     task: String,
     language: String,
     numbers: String,
@@ -50,7 +50,7 @@ impl PromptComponents {
 /// File-only settings. Authentication is resolved from an environment variable, never logged.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct DictationConfig {
+pub struct DictationConfig {
     pub enabled: bool,
     pub url: String,
     pub model: String,
@@ -154,7 +154,7 @@ impl DictationConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct MemoryConfig {
+pub struct MemoryConfig {
     pub enabled: bool,
     pub long_term: Vec<LongTerm>,
 }
@@ -192,24 +192,24 @@ impl MemoryConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TermKind {
+pub enum TermKind {
     ProperNoun,
     Phrase,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LongTerm {
+pub struct LongTerm {
     pub context: String,
     pub kind: TermKind,
     pub text: String,
 }
 
-pub(crate) fn valid_label(text: &str) -> bool {
+pub fn valid_label(text: &str) -> bool {
     !text.trim().is_empty() && text.chars().count() <= 64 && !text.chars().any(char::is_control)
 }
 
-pub(crate) fn valid_term(text: &str) -> bool {
+pub fn valid_term(text: &str) -> bool {
     !text.trim().is_empty() && text.chars().count() <= 80 && !text.chars().any(char::is_control)
 }
 

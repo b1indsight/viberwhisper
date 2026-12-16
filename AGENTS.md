@@ -29,7 +29,7 @@ This is a **cross-platform (macOS + Windows)** project:
 7. **Text Injection**: Output recognized text at the current cursor position on macOS and Windows
 8. **System Tray UI**: Status indicator (idle/recording), left-click recording toggle, and right-click history/exit menu
 9. **Setup and CLI Utilities**: First-run/on-demand setup plus config management and offline WAV transcription commands
-10. **STT Prompt Regression**: Capture paired WAV/reference datasets, rerun all ready audio with a temporary prompt, and finalize JSON metrics with coding-agent semantic review
+10. **STT Prompt Regression**: Use the separate prompt-lab development tool to capture paired WAV/reference datasets, rerun all ready audio with a temporary prompt, and finalize JSON metrics with coding-agent semantic review
 11. **Packaging and Release Automation**: CI workflows plus app bundle / installer release support
 
 ### User Flow
@@ -53,6 +53,10 @@ cargo test             # Run tests
 cargo test <test_name> # Run a specific test
 cargo clippy           # Check for linting errors
 cargo fmt              # Format code
+
+# Standalone development tool
+cargo run --locked --manifest-path prompt_lab/Cargo.toml -- --help
+cargo test --locked --manifest-path prompt_lab/Cargo.toml
 ```
 
 ### Version Control Commands
@@ -90,6 +94,7 @@ src/
     viberwhisper-app.rs      — Feature-gated Windows GUI-subsystem desktop entry point
     viberwhisper-preview.rs  — Integration-feature native preview demo and held-Enter smoke fixture
   lib.rs                     — Crate module root and public CLI/desktop application entry exports
+  development.rs             — Opt-in dev-tools API for recording, replay, and evaluation
   ui.rs                      — Desktop interaction module declarations
   ui/
     listener.rs              — Platform-action loop, session effects, transcription delivery
@@ -156,8 +161,9 @@ src/
   postprocess.rs             — Processor/session enums, typed config/errors, pass-through state
   postprocess/
     llm.rs                   — LlmPostProcessor with conservative and preheat sessions
-prompt_lab/                  — STT prompt-lab module loaded by src/lib.rs
-  mod.rs                     — Module declarations and exports
+prompt_lab/                  — Standalone development tool depending on viberwhisper
+  Cargo.toml                 — Independent package with its own lockfile
+  main.rs                    — CLI entry point and module declarations
   cli.rs                     — Prompt-lab subcommands and argument parsing tests
   command.rs                 — Dataset capture, regression, and agent-review CLI assembly
   capture.rs                 — Session WAV archive worker and raw-STT sample publication

@@ -41,12 +41,12 @@ pub struct TranscriberConfig {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TranscriberMetadata {
-    pub(crate) endpoint: String,
-    pub(crate) model: String,
-    pub(crate) language: Option<String>,
-    pub(crate) prompt: Option<String>,
-    pub(crate) temperature: f32,
+pub struct TranscriberMetadata {
+    pub endpoint: String,
+    pub model: String,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub temperature: f32,
 }
 
 impl TranscriberConfig {
@@ -75,7 +75,7 @@ impl TranscriberConfig {
         )
     }
 
-    pub(crate) fn metadata(&self) -> TranscriberMetadata {
+    pub fn metadata(&self) -> TranscriberMetadata {
         let mut endpoint = self.endpoint.clone();
         let _ = endpoint.set_username("");
         let _ = endpoint.set_password(None);
@@ -616,7 +616,7 @@ mod tests {
         document.post_process.enabled = true;
         document.inference.api.post_process.api_url = Some("not a URL".to_string());
         document.transcription.language = Some("zh".to_string());
-        // A prompt-lab STT run must work even when unrelated desktop/cleanup settings are invalid.
+        // Raw STT capture must work even when unrelated desktop/cleanup settings are invalid.
         let config = TranscriberConfig::from_config(&document).unwrap();
         assert_eq!(config.metadata().language.as_deref(), Some("zh"));
     }

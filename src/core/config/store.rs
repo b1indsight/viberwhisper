@@ -16,7 +16,8 @@ impl ConfigStore {
         })
     }
 
-    pub(crate) fn at(path: PathBuf) -> Self {
+    #[cfg(any(test, feature = "dev-tools"))]
+    pub fn at(path: PathBuf) -> Self {
         Self { path }
     }
 
@@ -69,7 +70,7 @@ impl ConfigStore {
 
     /// Refreshes bundled instructions on disk before recognition is assembled.
     /// Strict parsing precedes any write; readers and targeted tray edits remain read-only.
-    pub(crate) fn prepare(&self) -> Result<Option<ConfigDocument>, ConfigError> {
+    pub fn prepare(&self) -> Result<Option<ConfigDocument>, ConfigError> {
         let Some(contents) = self.read()? else {
             return Ok(None);
         };
@@ -173,7 +174,7 @@ fn fill_missing(value: &mut serde_json::Value, defaults: &serde_json::Value) {
 }
 
 /// Canonical shared directory for configuration and local transcription history.
-pub(crate) fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     const DIRECTORY: &str = "com.b1indsight.viberwhisper";
     #[cfg(target_os = "windows")]

@@ -1,6 +1,7 @@
 //! Realtime audio dictation with locally owned context and memory.
 
-pub(crate) const INPUT_LAYOUT: &str = "stable-prefix-dynamic-audio-v3";
+#[cfg(feature = "dev-tools")]
+pub const INPUT_LAYOUT: &str = "stable-prefix-dynamic-audio-v3";
 pub(crate) const UNKNOWN_CONTEXT: &str = "未知语境";
 
 pub(crate) mod config;
@@ -16,13 +17,17 @@ mod transport;
 pub(crate) use engine::{DictationWorker, RealtimeSession};
 pub(crate) use feedback::{Confirmation, Transcript};
 pub(crate) use learning::LearningWorker;
-pub(crate) use progress::Progress;
+pub use progress::Progress;
 mod offline;
-pub(crate) use offline::OfflineDictation;
+pub use offline::OfflineDictation;
+#[cfg(any(test, feature = "dev-tools"))]
 mod evaluation;
-pub(crate) use evaluation::{MemorySeed, RealtimeEvaluator, Replay, SegmentTrace};
-pub(crate) use memory::{Snapshot, copy_memory};
-pub(crate) use result::DictationResult;
+#[cfg(feature = "dev-tools")]
+pub use evaluation::{MemorySeed, RealtimeEvaluator, Replay, SegmentTrace};
+pub use memory::Snapshot;
+#[cfg(feature = "dev-tools")]
+pub use memory::copy_memory;
+pub use result::DictationResult;
 
 #[cfg(test)]
 mod tests;

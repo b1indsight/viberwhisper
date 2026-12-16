@@ -339,7 +339,7 @@ fn is_han(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::prompt_lab::ProperNounAnnotation;
+    use crate::ProperNounAnnotation;
 
     use super::{WerOperation, score_proper_nouns, score_wer};
 

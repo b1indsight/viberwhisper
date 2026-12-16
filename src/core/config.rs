@@ -16,7 +16,7 @@ pub use fields::ConfigKey;
 #[cfg(test)]
 use fields::{FieldError, FieldValue, SecretStatus};
 pub use store::ConfigStore;
-pub(crate) use store::config_dir;
+pub use store::config_dir;
 
 #[derive(Debug)]
 pub enum ConfigError {

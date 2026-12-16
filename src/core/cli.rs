@@ -1,7 +1,5 @@
 use clap::{Parser, Subcommand};
 
-use crate::prompt_lab::PromptLabCommand;
-
 /// ViberWhisper - voice-to-text typing utility
 #[derive(Parser, Debug)]
 #[command(
@@ -30,11 +28,6 @@ pub enum Commands {
         /// Optional output path (prints to stdout by default)
         #[arg(short, long)]
         output: Option<String>,
-    },
-    /// Capture, correct, and evaluate STT prompt datasets
-    PromptLab {
-        #[command(subcommand)]
-        action: PromptLabCommand,
     },
 }
 

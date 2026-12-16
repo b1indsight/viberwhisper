@@ -124,7 +124,7 @@ pub enum PostProcessor {
 
 impl PostProcessor {
     /// Desktop-only memory ownership; disabled cleanup never loads personal memory.
-    pub(crate) fn new_desktop(
+    pub fn new_desktop(
         config: PostProcessConfig,
         memory: MemoryConfig,
         path: Option<std::path::PathBuf>,
@@ -170,7 +170,7 @@ impl PostProcessor {
     }
 
     /// Drain accepted feedback without waiting for an unconfirmed preview or HTTP request.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         if let Self::Llm(processor) = self
             && let Some(learning) = &processor.learning
         {

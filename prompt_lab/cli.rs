@@ -1,8 +1,15 @@
-//! Command-line arguments for `viberwhisper prompt-lab`.
+//! Command-line arguments for `prompt-lab`.
 
 use std::path::PathBuf;
 
-use clap::{Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// Capture, correct, and evaluate STT prompt datasets.
+#[derive(Parser, Debug)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub action: PromptLabCommand,
+}
 
 #[derive(Subcommand, Debug)]
 pub enum PromptLabCommand {
@@ -118,13 +125,10 @@ pub enum PromptLabDatasetCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::cli::{Cli, Commands};
-    use clap::Parser;
 
     #[test]
     fn parses_prompt_lab_sample_correction_inputs() {
         let cli = Cli::try_parse_from([
-            "viberwhisper",
             "prompt-lab",
             "sample",
             "correct",
@@ -138,19 +142,16 @@ mod tests {
         ])
         .unwrap();
 
-        let Some(Commands::PromptLab {
+        let PromptLabCommand::Sample {
             action:
-                PromptLabCommand::Sample {
-                    action:
-                        PromptLabSampleCommand::Correct {
-                            dataset,
-                            id,
-                            reference,
-                            reference_file,
-                            proper_nouns_file,
-                        },
+                PromptLabSampleCommand::Correct {
+                    dataset,
+                    id,
+                    reference,
+                    reference_file,
+                    proper_nouns_file,
                 },
-        }) = cli.command
+        } = cli.action
         else {
             panic!("expected prompt-lab sample correct");
         };
@@ -170,7 +171,6 @@ mod tests {
     #[test]
     fn correction_rejects_two_reference_sources() {
         let error = Cli::try_parse_from([
-            "viberwhisper",
             "prompt-lab",
             "sample",
             "correct",
@@ -190,7 +190,6 @@ mod tests {
     #[test]
     fn evaluation_rejects_prompt_file_with_no_prompt() {
         let error = Cli::try_parse_from([
-            "viberwhisper",
             "prompt-lab",
             "evaluate",
             "--dataset",

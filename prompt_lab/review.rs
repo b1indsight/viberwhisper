@@ -157,12 +157,12 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::prompt_lab::regression::{
+    use crate::regression::{
         AGENT_REVIEW_RUBRIC_VERSION, Aggregates, DatasetSummary, EvaluationReport,
         ProperNounAggregate, REPORT_SCHEMA_VERSION, RunStatus, SCORING_POLICY_VERSION,
         SampleResult, Thresholds, WerAggregate,
     };
-    use crate::prompt_lab::{ProperNounAnnotation, SttSnapshot, score_proper_nouns, score_wer};
+    use crate::{ProperNounAnnotation, SttSnapshot, score_proper_nouns, score_wer};
 
     fn awaiting_report() -> EvaluationReport {
         let reference = "使用 Codex".to_string();
@@ -193,7 +193,7 @@ mod tests {
                 prompt: Some("candidate".to_string()),
                 short_prompt: None,
             },
-            prompt_sha256: crate::prompt_lab::dataset::sha256_bytes(
+            prompt_sha256: crate::dataset::sha256_bytes(
                 &serde_json::to_vec(&Some("candidate".to_string())).unwrap(),
             ),
             thresholds: Thresholds {
@@ -292,7 +292,7 @@ mod tests {
         });
         report["stt"]["endpoint"] = json!("ws://example.test/v1/realtime");
         report["stt"]["short_prompt"] = json!("short instructions");
-        let conditional_digest = crate::prompt_lab::dataset::sha256_bytes(
+        let conditional_digest = crate::dataset::sha256_bytes(
             &serde_json::to_vec(&json!([
                 "candidate",
                 "short instructions",

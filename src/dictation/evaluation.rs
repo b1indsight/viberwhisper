@@ -16,7 +16,7 @@ use std::{
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct MemorySeed {
+pub struct MemorySeed {
     pub long_term: Vec<LongTerm>,
     pub observations: Vec<Observation>,
 }
@@ -78,7 +78,7 @@ impl MemorySeed {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SegmentTrace {
+pub struct SegmentTrace {
     pub index: usize,
     /// Captured 24 kHz sample count before protocol padding; controls history visibility.
     pub source_samples: usize,
@@ -89,7 +89,7 @@ pub(crate) struct SegmentTrace {
 }
 
 /// Replays recording outputs using production memory, without any file or network access.
-pub(crate) struct MemoryReplay {
+pub struct MemoryReplay {
     memory: Memory,
 }
 
@@ -140,7 +140,7 @@ impl MemoryReplay {
 }
 
 /// Owns an ephemeral connection and memory for exactly one explicitly seeded scenario.
-pub(crate) struct RealtimeEvaluator {
+pub struct RealtimeEvaluator {
     settings: DictationConfig,
     key: Option<SecretValue>,
     runtime: tokio::runtime::Runtime,
@@ -208,7 +208,7 @@ impl RealtimeEvaluator {
     }
 }
 
-pub(crate) use MemoryReplay as Replay;
+pub use MemoryReplay as Replay;
 
 #[cfg(test)]
 mod tests;

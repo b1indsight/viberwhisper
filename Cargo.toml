@@ -9,6 +9,7 @@ repository = "https://github.com/b1indsight/viberwhisper"
 default-run = "viberwhisper"
 
 [features]
+dev-tools = []
 integration = ["objc2-app-kit/NSBitmapImageRep", "objc2-app-kit/NSImageRep"]
 windows-app = []
 diagnostic-logs = ["dep:chrono", "tracing-subscriber/json"]
@@ -26,11 +27,11 @@ required-features = ["integration"]
 test = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy", "integration", "windows-app", "diagnostic-logs"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy", "dev-tools", "integration", "windows-app", "diagnostic-logs"))'] }
 
 [dependencies]
 anyhow = "1"
-rdev = "=0.5.3"
+rdev = { path = "vendor/rdev", version = "=0.5.3" }
 cpal = "0.15"
 hound = "3.5"
 # rc.9's CPU archives retain macOS 11 support; rc.10 archives require macOS 13.3.
@@ -47,7 +48,6 @@ futures-util = { version = "0.3", features = ["sink"] }
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
 tokio-util = "0.7"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-sha2 = "0.10"
 jieba-rs = "0.7"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
@@ -76,8 +76,8 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }
 
-[patch.crates-io]
-rdev = { path = "vendor/rdev" }
+[dev-dependencies]
+sha2 = "0.10"
 
 [package.metadata.bundle]
 name = "ViberWhisper"

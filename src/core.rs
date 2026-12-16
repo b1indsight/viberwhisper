@@ -16,7 +16,6 @@ use tracing::{error, info, warn};
 
 use crate::core::cli::{Cli, Commands, ConfigAction};
 use crate::core::config::{ConfigDocument, ConfigStore, fields};
-use crate::prompt_lab;
 use crate::ui::setup;
 use crate::{audio, postprocess, text, transcriber};
 
@@ -60,9 +59,6 @@ pub fn run() -> Result<()> {
         }
         Some(Commands::Convert { input, output }) => {
             handle_convert(&input, output.as_deref())?;
-        }
-        Some(Commands::PromptLab { action }) => {
-            prompt_lab::handle(action)?;
         }
     }
 

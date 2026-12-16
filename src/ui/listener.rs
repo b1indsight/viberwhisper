@@ -1,15 +1,14 @@
-use std::sync::Arc;
-
 use anyhow::Result;
 use tracing::{info, warn};
 
 use crate::audio;
 use crate::core::listener::{ListenerConfig, RecordingConfig};
 use crate::core::recording_session::{RecordingState, SessionEvent};
+#[cfg(feature = "dev-tools")]
+use crate::development::{ConfigDocument, RecordingSink, TranscriberMetadata};
 use crate::history::HistoryStore;
 use crate::platform::PlatformAction;
 use crate::postprocess::PostProcessor;
-use crate::prompt_lab::{DatasetStore, PromptLabCapture, SttSnapshot};
 
 mod event_loop;
 mod permission;
@@ -65,13 +64,25 @@ pub(crate) fn run_with_config(config: ListenerConfig) -> Result<()> {
     run_with_mode(config.recording, ListenerMode::Delivery(post_processor))
 }
 
-pub(crate) fn run_capture(config: RecordingConfig, store: DatasetStore) -> Result<()> {
-    run_with_mode(config, ListenerMode::Capture(Arc::new(store)))
+/// Run the native tray and hotkeys with raw HTTP transcription and a custom recording sink.
+#[cfg(feature = "dev-tools")]
+pub fn run_capture(
+    document: &ConfigDocument,
+    create: impl FnOnce(TranscriberMetadata) -> Box<dyn RecordingSink>,
+) -> Result<()> {
+    crate::platform::initialize_dpi_awareness()?;
+    let config = RecordingConfig::from_config(document)?;
+    let metadata = config
+        .recognition
+        .metadata()
+        .expect("raw capture uses HTTP STT");
+    run_with_mode(config, ListenerMode::Capture(create(metadata)))
 }
 
 enum ListenerMode {
     Delivery(PostProcessor),
-    Capture(Arc<DatasetStore>),
+    #[cfg(feature = "dev-tools")]
+    Capture(Box<dyn RecordingSink>),
 }
 
 fn run_with_mode(config: RecordingConfig, mode: ListenerMode) -> Result<()> {
@@ -85,15 +96,6 @@ fn run_with_mode(config: RecordingConfig, mode: ListenerMode) -> Result<()> {
 
     info!("ViberWhisper voice-to-text listener starting");
 
-    let capture_stt = match &mode {
-        ListenerMode::Delivery(_) => None,
-        ListenerMode::Capture(_) => Some(SttSnapshot::from(
-            config
-                .recognition
-                .metadata()
-                .expect("raw capture uses HTTP STT"),
-        )),
-    };
     let streaming = config.recognition.is_realtime();
     let pause_aware = !streaming && matches!(mode, ListenerMode::Delivery(_));
 
@@ -125,10 +127,8 @@ fn run_with_mode(config: RecordingConfig, mode: ListenerMode) -> Result<()> {
             platform.tray.set_history(recent_history);
             ListenerOutput::delivery(platform.text_typer(), post_process, history_store)
         }
-        ListenerMode::Capture(store) => ListenerOutput::capture(
-            PromptLabCapture::new(store),
-            capture_stt.expect("capture mode snapshots STT metadata"),
-        ),
+        #[cfg(feature = "dev-tools")]
+        ListenerMode::Capture(sink) => ListenerOutput::Capture(sink),
     };
 
     let audio_proxy = proxy.clone();
@@ -142,12 +142,6 @@ fn run_with_mode(config: RecordingConfig, mode: ListenerMode) -> Result<()> {
     }
 
     info!("System tray icon started");
-
-    if matches!(output, ListenerOutput::Capture { .. }) {
-        info!(
-            "Prompt-lab capture mode enabled; audio and raw STT results will be saved without typing text"
-        );
-    }
 
     if let Some(binding) = config.hotkeys.hold {
         info!(

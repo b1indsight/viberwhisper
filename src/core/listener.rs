@@ -11,13 +11,14 @@ use crate::postprocess::PostProcessConfig;
 
 /// Settings shared by live delivery and raw STT capture.
 #[derive(Debug)]
-pub(crate) struct RecordingConfig {
+pub struct RecordingConfig {
     pub(crate) hotkeys: HotkeyConfig,
     pub(crate) audio: AudioConfig,
-    pub(crate) recognition: RecognitionConfig,
+    pub recognition: RecognitionConfig,
 }
 
 impl RecordingConfig {
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(crate) fn from_config(document: &ConfigDocument) -> Result<Self> {
         Self::build(document, true)
     }
@@ -42,15 +43,15 @@ impl RecordingConfig {
 
 /// Live text delivery adds optional cleanup to the recording settings.
 #[derive(Debug)]
-pub(crate) struct ListenerConfig {
-    pub(crate) recording: RecordingConfig,
-    pub(crate) post_process: PostProcessConfig,
-    pub(crate) memory: MemoryConfig,
-    pub(crate) language: Option<String>,
+pub struct ListenerConfig {
+    pub recording: RecordingConfig,
+    pub post_process: PostProcessConfig,
+    pub memory: MemoryConfig,
+    pub language: Option<String>,
 }
 
 impl ListenerConfig {
-    pub(crate) fn from_config(document: &ConfigDocument) -> Result<Self> {
+    pub fn from_config(document: &ConfigDocument) -> Result<Self> {
         Ok(Self {
             recording: RecordingConfig::build(document, false)?,
             post_process: if document.dictation.enabled {
