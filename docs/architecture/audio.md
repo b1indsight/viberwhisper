@@ -193,6 +193,10 @@ from an old `SessionId` are ignored after stop or session replacement. On stop, 
 200 ms wait remains before stream destruction. The remaining PCM vector is then moved out of
 the mutex without copying, and complete slices plus the final tail are encoded outside the lock.
 `RecorderStopOutcome::Stopped` therefore owns `Vec<WavChunk>` rather than file paths.
+If desktop dictation stops in its first second before any microphone callback delivers
+samples, it finishes quietly with no chunks. The interval excludes stream teardown.
+Longer recordings with no samples still produce an input warning, as do fixed-mode
+recordings without input. Overflow and encoding errors remain failures regardless of duration.
 
 Desktop HTTP and Realtime retain a bounded 60-second native PCM buffer. For HTTP this includes
 the current, not-yet-emitted segment; there is no second PCM accumulator or completed-audio queue

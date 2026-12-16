@@ -262,29 +262,63 @@ async fn failed_recording_reconnects_with_a_complete_prefix_and_fresh_audio() {
 }
 
 #[tokio::test]
+async fn quick_silent_recordings_do_not_require_a_realtime_service() {
+    // Connecting on key-down could turn a silent tap into a network failure
+    // even when the user released the key before the first microphone callback.
+    let (listener, settings) = listen().await;
+    drop(listener);
+    tokio::task::spawn_blocking(move || {
+        let engine = SessionOrchestrator::new_realtime(settings, None, None, None).unwrap();
+        for frames in 0..=2 {
+            let id = SessionId(frames);
+            engine.start_session(id).unwrap();
+            for _ in 0..frames {
+                engine.on_chunk_ready(
+                    id,
+                    crate::audio::chunk::encode_i16_wav(&[0; 160], 16_000).unwrap(),
+                );
+            }
+            assert!(engine.finish_for_delivery(id).unwrap().text.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
-    // Silence has no committed audio item, but still owns a declared text item.
-    // Both a full 30-second segment and its tail must clear audio and delete text.
+    // After speech starts, a full silent segment and its tail must still clear
+    // their prefixes. The next recording should omit only its leading silence.
     let (listener, settings) = listen().await;
     let server = tokio::spawn(async move {
         let mut socket = accept_session(&listener).await;
-        for prefix in ["silent-limit", "silent-tail"] {
-            declare_prefix(&mut socket, prefix).await;
-            expect_event(&mut socket, "input_audio_buffer.clear").await;
-            send_json(&mut socket, json!({"type":"input_audio_buffer.cleared"})).await;
-            crate::dictation::test_support::delete_audio(&mut socket, prefix).await;
+        for id in ["initial", "voiced"] {
+            let prefix = format!("prefix-{id}");
+            declare_prefix(&mut socket, &prefix).await;
+            let uploaded = commit_audio(&mut socket, id).await;
+            if id == "voiced" {
+                let (rate, speech) = crate::audio::decode_mono(&speech_frame()).unwrap();
+                assert_eq!(uploaded.len(), speech.len() * 24_000 / rate as usize * 2);
+            }
+            let request = expect_event(&mut socket, "response.create").await;
+            assert_eq!(request["response"]["input"][0]["id"], prefix);
+            complete_response(
+                &mut socket,
+                &request,
+                &format!("{id}-response"),
+                r#"{"memory_candidates":[],"context":"未知语境","text":"有声音"}"#,
+            )
+            .await;
+            delete_segment(&mut socket, id).await;
+            if id == "initial" {
+                for prefix in ["silent-limit", "silent-tail"] {
+                    declare_prefix(&mut socket, prefix).await;
+                    expect_event(&mut socket, "input_audio_buffer.clear").await;
+                    send_json(&mut socket, json!({"type":"input_audio_buffer.cleared"})).await;
+                    crate::dictation::test_support::delete_audio(&mut socket, prefix).await;
+                }
+            }
         }
-        commit_segment(&mut socket, "voiced").await;
-        let request = expect_event(&mut socket, "response.create").await;
-        assert_eq!(request["response"]["input"][0]["id"], "prefix-voiced");
-        complete_response(
-            &mut socket,
-            &request,
-            "voiced-response",
-            r#"{"memory_candidates":[],"context":"未知语境","text":"有声音"}"#,
-        )
-        .await;
-        delete_segment(&mut socket, "voiced").await;
     });
     timeout(
         Duration::from_secs(10),
@@ -294,15 +328,20 @@ async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
                 let id = SessionId(turn);
                 engine.start_session(id).unwrap();
                 if turn == 0 {
+                    engine.on_chunk_ready(id, speech_frame());
                     engine.on_chunk_ready(
                         id,
-                        crate::audio::chunk::encode_i16_wav(&vec![0; 720_001], 24000).unwrap(),
+                        crate::audio::chunk::encode_i16_wav(&vec![0; 35 * 16_000], 16_000).unwrap(),
                     );
                 } else if turn == 2 {
+                    engine.on_chunk_ready(
+                        id,
+                        crate::audio::chunk::encode_i16_wav(&[0; 160], 16_000).unwrap(),
+                    );
                     engine.on_chunk_ready(id, speech_frame());
                 }
                 let text = engine.finish_for_delivery(id).unwrap().text;
-                assert_eq!(text, if turn == 2 { "有声音" } else { "" });
+                assert_eq!(text, if turn == 1 { "" } else { "有声音" });
             }
         }),
     )

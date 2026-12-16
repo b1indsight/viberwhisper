@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::WavSpec;
@@ -114,6 +114,7 @@ enum ChunkMode {
 
 struct ActiveRecording {
     session_id: SessionId,
+    started_at: Instant,
     shared: Arc<RecordingBuffer>,
     stream: Option<cpal::Stream>,
     /// Number of samples already emitted as chunks during the current recording.
@@ -393,6 +394,7 @@ impl AudioRecorder {
             return Err(error.into());
         }
         active.stream = Some(stream);
+        active.started_at = Instant::now();
         info!("Recording started");
         Ok(active)
     }
@@ -422,8 +424,13 @@ impl AudioRecorder {
             };
         }
 
+        // A tap can end before the first input callback. Measure before stream
+        // teardown, and still report a microphone that stays empty for a second.
+        let quick_tap = self.chunk_mode != ChunkMode::Fixed
+            && active.started_at.elapsed() < Duration::from_secs(1);
         let (chunks, warning) = match active.stop() {
             Ok(chunks) => (chunks, None),
+            Err(RecorderError::NoAudioData) if quick_tap => (Vec::new(), None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
         RecorderStopOutcome::Stopped {
@@ -483,6 +490,7 @@ impl ActiveRecording {
         };
         Ok(Self {
             session_id,
+            started_at: Instant::now(),
             shared: Arc::new(buffer),
             stream: None,
             flushed_samples: 0,
@@ -1108,6 +1116,33 @@ mod tests {
                 );
             }
             _ => panic!("expected remaining audio to be chunked"),
+        }
+    }
+
+    #[test]
+    fn quick_desktop_stop_before_first_callback_is_quiet() {
+        // A quick hotkey tap can end before the microphone supplies any samples.
+        // A recorder warning here would open a failure preview for an empty tap.
+        for mode in [ChunkMode::Frames, ChunkMode::Pauses] {
+            let mut recorder = recorder_for_buffer(Vec::new(), 3200);
+            recorder.chunk_mode = mode;
+            recorder.active = Some(ActiveRecording::new(SessionId(1), 16_000, mode).unwrap());
+            assert!(matches!(
+                recorder.stop_recording(SessionId(1)),
+                RecorderStopOutcome::Stopped { chunks, warning: None, .. } if chunks.is_empty()
+            ));
+            assert!(!recorder.is_recording());
+
+            let mut stalled = ActiveRecording::new(SessionId(2), 16_000, mode).unwrap();
+            stalled.started_at -= Duration::from_secs(2);
+            recorder.active = Some(stalled);
+            assert!(matches!(
+                recorder.stop_recording(SessionId(2)),
+                RecorderStopOutcome::Stopped {
+                    warning: Some(_),
+                    ..
+                }
+            ));
         }
     }
 

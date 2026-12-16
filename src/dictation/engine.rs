@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     audio::{
-        PcmResampler, WavChunk,
+        PcmResampler, WavChunk, contains_audible_window,
         segment::{Segmentation, Segmenter},
     },
     core::{config::SecretValue, orchestrator::SessionError},
@@ -185,6 +185,30 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Keep the socket idle until a recorder frame contains potential speech.
+/// Only discard proven silence. After this frame, pauses belong to the segment timeline.
+async fn first_audible_frame(
+    frames: &mut async_mpsc::Receiver<WavChunk>,
+    connection: &mut Option<Connection>,
+) -> Option<WavChunk> {
+    let audible = async {
+        while let Some(frame) = frames.recv().await {
+            if !matches!(contains_audible_window(&frame), Ok(false)) {
+                return Some(frame);
+            }
+        }
+        None
+    };
+    tokio::pin!(audible);
+    if let Some(socket) = connection {
+        tokio::select! {
+            frame = &mut audible => return frame,
+            _ = socket.idle() => *connection = None,
+        }
+    }
+    audible.await
+}
+
 async fn worker(
     settings: DictationConfig,
     key: Option<SecretValue>,
@@ -220,31 +244,39 @@ async fn worker(
             .take()
             .map(|progress| (progress, language.clone()));
         let mut pending = None;
-        let mut reused_connection = connection.is_some();
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             _ = job.cancelled.cancelled() => Err(anyhow::anyhow!("dictation cancelled")),
             result = async {
+                let mut first_frame = first_audible_frame(&mut job.frames, &mut connection).await;
+                if first_frame.is_none() {
+                    return Ok(());
+                }
+                let mut reused_connection = connection.is_some();
                 if connection.is_none() {
                     connection = Some(Connection::connect(&settings, key.as_ref().map(SecretValue::expose)).await?);
                 }
                 loop {
                     let socket = connection.as_mut().unwrap();
-                    let frame = tokio::select! {
-                        frame = job.frames.recv() => frame,
-                        event = socket.receive_while_recording() => {
-                            if let Err(error) = event {
-                                // An idle connection that died before any audio upload can safely reconnect once.
-                                if reused_connection && recording.has_not_uploaded() {
-                                    tracing::warn!(%error, "Reused idle Realtime connection closed before upload; reconnecting");
-                                    reused_connection = false;
-                                    connection = Some(Connection::connect(&settings, key.as_ref().map(SecretValue::expose)).await?);
-                                    continue;
+                    let frame = if first_frame.is_some() {
+                        first_frame.take()
+                    } else {
+                        tokio::select! {
+                            frame = job.frames.recv() => frame,
+                            event = socket.receive_while_recording() => {
+                                if let Err(error) = event {
+                                    // An idle connection that died before any audio upload can safely reconnect once.
+                                    if reused_connection && recording.has_not_uploaded() {
+                                        tracing::warn!(%error, "Reused idle Realtime connection closed before upload; reconnecting");
+                                        reused_connection = false;
+                                        connection = Some(Connection::connect(&settings, key.as_ref().map(SecretValue::expose)).await?);
+                                        continue;
+                                    }
+                                    return Err(error);
                                 }
-                                return Err(error);
+                                continue;
                             }
-                            continue;
                         }
                     };
                     let Some(frame) = frame else { break; };

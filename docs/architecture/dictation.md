@@ -117,6 +117,11 @@ a second recorder/callback protocol; shared `audio::decode_mono` uses the existi
 reader, and the network worker maintains one resampler per recording. The small headers never reach the service. The microphone callback only
 collects/downmixes input and notifies readiness; network and inference stay off the UI thread.
 
+The desktop worker skips leading frames that the shared energy check confirms are silent.
+It opens a connection only when it has audio to send. A silent tap can therefore finish
+without a service request. An inconclusive energy check retains the frame. From the first
+retained frame onward, all pauses and tails stay on the recording timeline.
+
 Desktop `Recording` applies the shared pause-aware segmenter to 24 kHz PCM before appending
 each contiguous slice. After speech evidence, 800 ms of consecutive analyzed quiet can close a
 segment; 30 seconds (or the canonical byte capacity) always closes it first, and stop flushes
