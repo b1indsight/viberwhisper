@@ -16,7 +16,7 @@ fn fixture() -> RealtimeCases {
 fn documented_seeded_learning_and_expiration_fixture_is_valid() {
     let cases = RealtimeCases::read(Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/realtime-cases.json"
+        "/prompt_lab/fixtures/realtime-cases.json"
     )))
     .unwrap();
     cases.validate(&["first".into(), "second".into()]).unwrap();

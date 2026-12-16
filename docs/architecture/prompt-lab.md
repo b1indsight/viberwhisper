@@ -13,7 +13,6 @@ One prompt-lab process owns a dataset at a time.
 
 ```text
 prompt_lab/
-  Cargo.toml       — standalone, unpublished development package
   main.rs          — command-line entry point and logging
   cli.rs           — prompt-lab subcommands and arguments
   command.rs       — CLI/config/backend assembly
@@ -26,10 +25,10 @@ prompt_lab/
   review.rs        — coding-agent input identity/coverage validation and report completion
 ```
 
-The standalone `prompt-lab` binary depends on the application library through a local Cargo
-dependency with the `dev-tools` feature. The desktop package builds independently of this
-directory. Its CLI exposes only setup, configuration and conversion. Run
-`cargo run --locked --manifest-path prompt_lab/Cargo.toml -- --help` from the repository root.
+The root Cargo package registers `prompt_lab/main.rs` as the `prompt-lab` binary.
+It imports `viberwhisper::development` and shares the desktop application's lockfile.
+The binary requires `dev-tools`, so default builds skip it. Use `cargo lab --help` at
+the repository root to enable that feature and run the tool.
 
 The library's opt-in `development` module exposes recording, replay and recognition APIs.
 For `record`, the tool supplies a `RecordingSink` that owns dataset storage and detaches a

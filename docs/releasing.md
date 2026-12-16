@@ -43,9 +43,7 @@ Choose the version according to SemVer, then update:
 
 1. `version` in `Cargo.toml`;
 2. the root `Cargo.lock` by running a Cargo command;
-3. the local `viberwhisper` dependency entry in `prompt_lab/Cargo.lock` with
-   `cargo check --manifest-path prompt_lab/Cargo.toml` so the tool's locked CI build follows the new version;
-4. `changelog` with maintainer- and user-visible changes.
+3. `changelog` with maintainer- and user-visible changes.
 
 Release versions must be stable numeric `major.minor.patch` values. The Windows Installer fields
 limit major and minor to 255 and patch to 65535; prerelease/build suffixes and `0.0.0` are rejected

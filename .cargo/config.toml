@@ -1,0 +1,2 @@
+[alias]
+lab = "run --locked --features dev-tools --bin prompt-lab --"

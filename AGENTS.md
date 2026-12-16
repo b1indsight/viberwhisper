@@ -54,9 +54,9 @@ cargo test <test_name> # Run a specific test
 cargo clippy           # Check for linting errors
 cargo fmt              # Format code
 
-# Standalone development tool
-cargo run --locked --manifest-path prompt_lab/Cargo.toml -- --help
-cargo test --locked --manifest-path prompt_lab/Cargo.toml
+# Development tool (requires the dev-tools feature, enabled by cargo lab)
+cargo lab --help
+cargo test --locked --features dev-tools --bin prompt-lab
 ```
 
 ### Version Control Commands
@@ -161,8 +161,7 @@ src/
   postprocess.rs             — Processor/session enums, typed config/errors, pass-through state
   postprocess/
     llm.rs                   — LlmPostProcessor with conservative and preheat sessions
-prompt_lab/                  — Standalone development tool depending on viberwhisper
-  Cargo.toml                 — Independent package with its own lockfile
+prompt_lab/                  — Feature-gated prompt-lab binary in the root Cargo package
   main.rs                    — CLI entry point and module declarations
   cli.rs                     — Prompt-lab subcommands and argument parsing tests
   command.rs                 — Dataset capture, regression, and agent-review CLI assembly

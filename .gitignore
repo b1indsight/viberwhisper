@@ -2,7 +2,6 @@
 
 # Rust build artifacts
 /target/
-/prompt_lab/target/
 /.cache/
 
 # Config with secrets

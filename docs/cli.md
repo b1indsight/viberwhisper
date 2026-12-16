@@ -83,9 +83,9 @@ HTTP 路径按 `post_process.enabled` 决定是否整理文字；失败时回退
 桌面程序不包含评测命令。开发时可在仓库根目录单独运行工具。
 
 ```bash
-cargo run --locked --manifest-path prompt_lab/Cargo.toml -- --help
-cargo run --locked --manifest-path prompt_lab/Cargo.toml -- record --help
-cargo run --locked --manifest-path prompt_lab/Cargo.toml -- evaluate --help
+cargo lab --help
+cargo lab record --help
+cargo lab evaluate --help
 ```
 
 `prompt-lab` 提供录音采集、参考文本校正、数据集验证、全量重跑和编码代理语义复核。
