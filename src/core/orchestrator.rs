@@ -3,6 +3,7 @@
 //! `SessionOrchestrator` owns recording-session chunk tracking, background transcription,
 //! convergence wait, and result merging.
 
+use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -203,10 +204,38 @@ enum SessionWorker {
 }
 
 impl SessionWorker {
+    fn on_chunk_ready(&self, chunk: WavChunk) {
+        match self {
+            Self::Http(session) => session.on_chunk_ready(chunk),
+            Self::Realtime(session) => session.on_chunk_ready(chunk),
+        }
+    }
+
+    fn recording_error(&self) -> Option<String> {
+        match self {
+            Self::Http(session) => session.recording_error(),
+            Self::Realtime(session) => session.recording_error(),
+        }
+    }
+
+    fn fail(&self, error: &str) {
+        match self {
+            Self::Http(session) => session.fail(error),
+            Self::Realtime(session) => session.fail(error),
+        }
+    }
+
     fn abort(self) {
         match self {
-            Self::Http(session) => session.cancelled.cancel(),
+            Self::Http(session) => session.abort(),
             Self::Realtime(session) => session.abort(),
+        }
+    }
+
+    fn finish(self) -> Result<Transcript, SessionError> {
+        match self {
+            Self::Http(session) => session.finish(),
+            Self::Realtime(session) => session.finish(),
         }
     }
 }
@@ -268,11 +297,10 @@ impl SessionOrchestrator {
                 transcriber,
                 config,
             } => SessionWorker::Http(HttpSession::new(
+                session_id,
                 Arc::clone(transcriber),
                 config.clone(),
-                progress.map_or_else(CancellationToken::new, |progress| {
-                    progress.cancelled.clone()
-                }),
+                progress,
             )),
             SessionBackend::Realtime(worker) => {
                 SessionWorker::Realtime(worker.start_session(progress))
@@ -284,18 +312,15 @@ impl SessionOrchestrator {
     }
 
     pub fn on_chunk_ready(&self, session_id: SessionId, chunk: WavChunk) {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(session) = inner.as_mut().filter(|s| s.session_id == session_id) else {
+        let inner = self.inner.lock().unwrap();
+        let Some(session) = inner.as_ref().filter(|s| s.session_id == session_id) else {
             warn!(
                 session_id = session_id.0,
                 "Rejecting chunk without matching active session"
             );
             return;
         };
-        match &mut session.worker {
-            SessionWorker::Http(session) => session.on_chunk_ready(session_id, chunk),
-            SessionWorker::Realtime(session) => session.on_chunk_ready(chunk),
-        }
+        session.worker.on_chunk_ready(chunk);
     }
 
     /// Detach only the requested session; stale stop/cancel events leave the active one intact.
@@ -322,13 +347,9 @@ impl SessionOrchestrator {
 
     /// Desktop finalization retains the optional, single-use confirmation capability.
     pub fn finish_for_delivery(&self, session_id: SessionId) -> Result<Transcript, SessionError> {
-        match self
-            .take_session(session_id)
+        self.take_session(session_id)
             .map_err(SessionError::Routing)?
-        {
-            SessionWorker::Http(session) => session.finish().map(Transcript::from),
-            SessionWorker::Realtime(session) => session.finish(),
-        }
+            .finish()
     }
 
     pub fn abort_session(&self, session_id: SessionId) -> Result<(), SessionRoutingError> {
@@ -339,27 +360,17 @@ impl SessionOrchestrator {
 
     pub fn recording_error(&self, session_id: SessionId) -> Option<String> {
         let inner = self.inner.lock().unwrap();
-        match &inner
+        inner
             .as_ref()
             .filter(|s| s.session_id == session_id)?
             .worker
-        {
-            SessionWorker::Realtime(session) => session.recording_error(),
-            SessionWorker::Http(session) => session.input_failure.clone(),
-        }
+            .recording_error()
     }
 
     pub fn fail_session(&self, session_id: SessionId, error: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(active) = inner.as_mut().filter(|s| s.session_id == session_id) {
-            match &mut active.worker {
-                SessionWorker::Realtime(session) => session.fail(error),
-                SessionWorker::Http(session) => {
-                    session
-                        .input_failure
-                        .get_or_insert_with(|| error.to_owned());
-                }
-            }
+        let inner = self.inner.lock().unwrap();
+        if let Some(active) = inner.as_ref().filter(|s| s.session_id == session_id) {
+            active.worker.fail(error);
         }
     }
 
@@ -381,22 +392,25 @@ impl Drop for SessionOrchestrator {
 }
 
 struct HttpSession {
+    session_id: SessionId,
     // Append one state per chunk, including rejected submissions, so worker indices stay valid.
-    chunk_states: Vec<ChunkState>,
+    chunk_states: RefCell<Vec<ChunkState>>,
     chunk_tx: mpsc::SyncSender<WorkerMsg>,
     result_rx: mpsc::Receiver<WorkerEvent>,
     worker: thread::JoinHandle<()>,
     cancelled: CancellationToken,
     config: OrchestratorConfig,
-    input_failure: Option<String>,
+    input_failure: OnceCell<String>,
 }
 
 impl HttpSession {
     fn new(
+        session_id: SessionId,
         transcriber: Arc<dyn Transcriber>,
         config: OrchestratorConfig,
-        cancelled: CancellationToken,
+        progress: Option<Progress>,
     ) -> Self {
+        let cancelled = progress.map_or_else(CancellationToken::new, |progress| progress.cancelled);
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<WorkerMsg>(2);
         let (result_tx, result_rx) = mpsc::channel::<WorkerEvent>();
         let worker_cancelled = cancelled.clone();
@@ -404,18 +418,20 @@ impl HttpSession {
             worker_loop(chunk_rx, result_tx, transcriber, worker_cancelled);
         });
         Self {
-            chunk_states: Vec::new(),
+            session_id,
+            chunk_states: RefCell::new(Vec::new()),
             chunk_tx,
             result_rx,
             worker,
             cancelled,
             config,
-            input_failure: None,
+            input_failure: OnceCell::new(),
         }
     }
 
-    fn on_chunk_ready(&mut self, session_id: SessionId, chunk: WavChunk) {
-        let index = self.chunk_states.len();
+    fn on_chunk_ready(&self, chunk: WavChunk) {
+        let mut chunk_states = self.chunk_states.borrow_mut();
+        let index = chunk_states.len();
 
         let state = if let Err(e) = self.chunk_tx.try_send(WorkerMsg { index, chunk }) {
             let message = match e {
@@ -423,7 +439,7 @@ impl HttpSession {
                 mpsc::TrySendError::Disconnected(_) => "worker channel closed",
             };
             error!(
-                session_id = session_id.0,
+                session_id = self.session_id.0,
                 index,
                 error = message,
                 "Failed to enqueue chunk; marking as failed"
@@ -433,21 +449,33 @@ impl HttpSession {
             info!(index = index, "Chunk enqueued for background transcription");
             ChunkState::Flushed
         };
-        self.chunk_states.push(state);
+        chunk_states.push(state);
 
         while let Ok(event) = self.result_rx.try_recv() {
-            apply_worker_event(&mut self.chunk_states, event);
+            apply_worker_event(&mut chunk_states, event);
         }
     }
 
-    fn finish(self) -> Result<String, SessionError> {
+    fn recording_error(&self) -> Option<String> {
+        self.input_failure.get().cloned()
+    }
+
+    fn fail(&self, error: &str) {
+        self.input_failure.get_or_init(|| error.to_owned());
+    }
+
+    fn abort(self) {
+        self.cancelled.cancel();
+    }
+
+    fn finish(self) -> Result<Transcript, SessionError> {
         let session = self;
         // Closing the sender is non-blocking. The receiver still drains every
         // queued chunk before its iterator ends, so the convergence deadline
         // covers the entire shutdown rather than starting after a blocking send.
         drop(session.chunk_tx);
 
-        let mut chunk_states = session.chunk_states;
+        let mut chunk_states = session.chunk_states.into_inner();
         let result_rx = session.result_rx;
         let worker = session.worker;
         let deadline = Instant::now() + session.config.convergence_timeout;
@@ -541,7 +569,7 @@ impl HttpSession {
             });
         }
 
-        if let Some(error) = session.input_failure {
+        if let Some(error) = session.input_failure.into_inner() {
             return Err(SessionError::InputFailure {
                 error,
                 partial_text: merge_texts(
@@ -553,7 +581,7 @@ impl HttpSession {
         if chunk_states.is_empty() {
             return Err(SessionError::NoChunks);
         }
-        collect_results(&chunk_states, session.config.language.clone())
+        collect_results(&chunk_states, session.config.language).map(Transcript::from)
     }
 }
 
@@ -772,10 +800,9 @@ mod tests {
         orchestrator.on_chunk_ready(SessionId(1), test_chunk());
         assert_eq!(calls.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
         orchestrator.on_chunk_ready(SessionId(1), test_chunk());
-        assert_eq!(
-            orchestrator.finish_session(SessionId(1)).unwrap(),
-            "repeat repeat"
-        );
+        let transcript = orchestrator.finish_for_delivery(SessionId(1)).unwrap();
+        assert_eq!(transcript.text, "repeat repeat");
+        assert!(transcript.confirmation.is_none());
     }
 
     #[test]
@@ -1176,13 +1203,17 @@ mod tests {
     #[test]
     fn abort_rejects_wrong_id_and_preserves_active_session() {
         let orch = default_orchestrator(Arc::new(MockTranscriber));
-        orch.start_session(SessionId(1)).unwrap();
+        let progress = Progress::new(|| {});
+        orch.start_session_with_progress(SessionId(1), Some(progress.clone()))
+            .unwrap();
 
         assert!(matches!(
             orch.abort_session(SessionId(2)),
             Err(SessionRoutingError::SessionMismatch { .. })
         ));
-        assert!(orch.abort_session(SessionId(1)).is_ok());
+        assert!(!progress.cancelled.is_cancelled());
+        orch.abort_session(SessionId(1)).unwrap();
+        assert!(progress.cancelled.is_cancelled());
     }
 
     #[test]

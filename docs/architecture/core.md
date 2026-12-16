@@ -144,6 +144,10 @@ and convergence rules below apply equally to fixed raw capture and already-segme
 Realtime connection/audio details live in
 [dictation](dictation.md).
 
+`SessionWorker` forwards `on_chunk_ready`, `recording_error`, `fail`, `abort`, and `finish` to
+`HttpSession` or `RealtimeSession`. Each session handles its own input failures and cancellation.
+Both return `Result<Transcript, SessionError>` from `finish`.
+
 Desktop `finish_for_delivery` retains an optional single-use Realtime confirmation handle with
 the text. The preview worker returns final edited text through that handle only after successful
 delivery. The public string-only `finish_session` discards the handle; it cannot silently confirm
@@ -156,7 +160,7 @@ learning. HTTP results and partial failures carry no learning capability.
 - **Convergence Timeout**: Recorder stop and tail submission precede finalization. Closing the HTTP input starts the module-owned 30-second convergence budget for queued chunks and requests. An all-terminal registry proves no chunk results remain outstanding; the worker has no unregistered audio or tail. Timeout cancels remaining work and reports the number of pending chunks.
 - **Partial Failure**: If some chunks succeed and others fail, returns partial text with an error
 - **Bounded Queue**: Both HTTP workflows use the original capacity-two complete-chunk queue and one serial STT worker. Nonblocking submission marks a full/disconnected queue's rejected chunk as Failed; later chunks may still be accepted. Finalization reports these failures with partial text. It does not wait for queue space, expand capacity or introduce another queue.
-- **Input Integrity**: Recorder overflow wakes the UI through the existing audio-readiness event. Desktop delivery records the first recorder error in the session-owned `input_failure: Option<String>`, under the existing session mutex. Stop warnings also reach this field when stop precedes readiness handling. Finalization returns `InputFailure` with any completed text, including when no chunk was produced; raw prompt-lab recorder warnings retain their original log-only behavior. HTTP has no short-frame decoder, shared fault notifier or separate EOF protocol.
+- **Input Integrity**: Recorder overflow wakes the UI through the existing audio-readiness event. `HttpSession::fail` keeps the first recorder error under the existing session mutex. Stop warnings also reach this method when stop precedes readiness handling. Finalization returns `InputFailure` with any completed text, including when no chunk was produced. Raw prompt-lab recorder warnings retain their original log-only behavior. HTTP has no short-frame decoder, shared fault notifier or separate EOF protocol.
 - **Memory Ownership**: Queued chunks are immutable shared WAV bytes. Rejected, stale, cancelled, or completed chunks are released by normal ownership drops; the orchestrator performs no chunk-file cleanup.
 - **Strict Session Routing**: start, chunk, finish, and abort operations carry `SessionId`; duplicate starts and mismatched IDs are rejected without replacing active work.
 
