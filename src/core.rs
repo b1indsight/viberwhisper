@@ -5,7 +5,6 @@ pub mod config;
 pub(crate) mod listener;
 pub(crate) mod logging;
 pub mod orchestrator;
-mod prompt_lab;
 pub(crate) mod recognition;
 pub mod recording_session;
 
@@ -17,6 +16,7 @@ use tracing::{error, info, warn};
 
 use crate::core::cli::{Cli, Commands, ConfigAction};
 use crate::core::config::{ConfigDocument, ConfigStore, fields};
+use crate::prompt_lab;
 use crate::ui::setup;
 use crate::{audio, postprocess, text, transcriber};
 
@@ -105,14 +105,6 @@ fn run_listener_with_setup() -> Result<()> {
         crate::ui::listener::run_with_config(config)?;
     }
     Ok(())
-}
-
-fn load_config() -> Result<(ConfigStore, ConfigDocument)> {
-    let store = ConfigStore::discover()?;
-    let document = store
-        .load()?
-        .context("configuration is missing; run setup first")?;
-    Ok((store, document))
 }
 
 fn handle_config(action: ConfigAction) -> Result<()> {

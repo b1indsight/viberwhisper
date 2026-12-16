@@ -1,20 +1,27 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use super::listener::RecordingConfig;
-use super::load_config;
-use crate::core::cli::{
+use super::cli::{
     PromptLabCommand, PromptLabDatasetCommand, PromptLabReportCommand, PromptLabSampleCommand,
     PromptLabSampleStatus,
 };
+use crate::core::config::{ConfigDocument, ConfigStore, config_dir};
+use crate::core::listener::RecordingConfig;
 use crate::prompt_lab::{
     DatasetStore, EvaluationReport, EvaluationRequest, ProperNounAnnotation, ReferenceStatus,
     RunStatus, SttSnapshot, Thresholds, apply_review, evaluate,
 };
 
-pub(super) fn handle(action: PromptLabCommand) -> Result<()> {
+fn load_config() -> Result<ConfigDocument> {
+    ConfigStore::discover()?
+        .load()?
+        .context("configuration is missing; run setup first")
+}
+
+/// Runs the requested prompt-lab workflow with the selected dataset or report.
+pub(crate) fn handle(action: PromptLabCommand) -> Result<()> {
     match action {
         PromptLabCommand::Record { dataset } => record(dataset),
         PromptLabCommand::Sample { action } => sample(action),
@@ -74,7 +81,7 @@ fn evaluate_command(command: EvaluateCommand) -> Result<()> {
         .as_deref()
         .map(EvaluationReport::read)
         .transpose()?;
-    let (_, document) = load_config()?;
+    let document = load_config()?;
     if command.realtime_cases.is_some() && !document.dictation.enabled {
         return Err(std::io::Error::other(
             "--realtime-cases requires the Realtime dictation backend",
@@ -119,7 +126,7 @@ fn evaluate_command(command: EvaluateCommand) -> Result<()> {
             },
         )?
     } else {
-        let source = super::config::config_dir().map(|path| path.join("dictation-memory.json"));
+        let source = config_dir().map(|path| path.join("dictation-memory.json"));
         let runner = crate::prompt_lab::production::Runner::new(&document, prompt, source)?;
         crate::prompt_lab::evaluate_production(
             &dataset,
@@ -185,7 +192,7 @@ fn report(action: PromptLabReportCommand) -> Result<()> {
 
 fn record(root: PathBuf) -> Result<()> {
     let dataset = DatasetStore::open_or_create(root)?;
-    let (_, document) = load_config()?;
+    let document = load_config()?;
     let config = RecordingConfig::from_config(&document)?;
     crate::ui::listener::run_capture(config, dataset)
 }

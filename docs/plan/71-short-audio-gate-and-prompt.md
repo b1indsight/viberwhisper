@@ -34,7 +34,7 @@
 回复：{"context":"未知语境","memory_candidates":[],"text":""}
 ```
 
-- **显式覆盖：** 完整 `dictation.prompt`（包括空字符串）、lab `--prompt-file` / `--no-prompt` 保持字面优先，不自动改写。旧组件对象缺少新增 `examples` 字段时也保持原文，不猜测其 `memory` 中的示例边界。当前个人配置有完整字符串覆盖，因此新默认策略不会自动作用于这份个人配置；测试使用隔离副本的组件策略。[覆盖入口](../../src/dictation/config.rs)、[lab 候选覆盖](../../src/prompt_lab/production.rs)
+- **显式覆盖：** 完整 `dictation.prompt`（包括空字符串）、lab `--prompt-file` / `--no-prompt` 保持字面优先，不自动改写。旧组件对象缺少新增 `examples` 字段时也保持原文，不猜测其 `memory` 中的示例边界。当前个人配置有完整字符串覆盖，因此新默认策略不会自动作用于这份个人配置；测试使用隔离副本的组件策略。[覆盖入口](../../src/dictation/config.rs)、[lab 候选覆盖](../../prompt_lab/production.rs)
 - **HTTP prompt：** HTTP STT 使用独立的 `transcription.prompt`，没有这 17 组 Realtime 示例，不套用 Realtime JSON 示例；只共享门控和阈值变化。[HTTP 配置与请求](../../src/transcriber/api.rs)
 
 ### 技术设计与接口

@@ -294,7 +294,7 @@ UTF-8 范围独立手写。八组固定输入包括：同名只列一次、完�
 `cargo test --locked --lib candidate_groups_require_unambiguous_complete_occurrences` 复现。
 这些是客户端合同实验，不是模型识别率或推理速度对照。
 
-**评测迁移。** [Realtime 评测](../../src/prompt_lab/realtime.rs)使用
+**评测迁移。** [Realtime 评测](../../prompt_lab/realtime.rs)使用
 `Option<String>` 语境断言；省略/null 不检查，保留字符串检查原始输出。候选断言为
 字符串数组，快照和 seed 术语仍有类型。cases schema 2 与 policy
 `realtime-context-memory-v5` 在嵌套反序列化前校验；旧 Realtime cases/报告需迁移并
@@ -332,7 +332,7 @@ Realtime 传输与评测元数据。内置提示词与示例相同，组合后�
 共享解析同时计算内部 `metadata_valid: bool`，不添加模型 JSON 字段。少于八项时，
 数组必须按顺序覆盖所提供名称的全部有效出现；恰好八项时，允许是这些名称的前八次
 出现。名称不存在、乱序、包含片段、交叉、自重叠、非法字段及超过八项仍判失败。
-[评测](../../src/prompt_lab/realtime.rs)直接使用该判定，不复制定位逻辑，也不将
+[评测](../../prompt_lab/realtime.rs)直接使用该判定，不复制定位逻辑，也不将
 “数组长度为八”一概放行。`memory_candidates` 继续只含次数完整的安全名称组；
 `candidates_present/absent` 仍断言这些保留候选，而非所有原始数组项。
 

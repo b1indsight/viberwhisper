@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SPEECH: &[u8] = include_bytes!("../../../tests/fixtures/audio/speech.wav");
+const SPEECH: &[u8] = include_bytes!("../../tests/fixtures/audio/speech.wav");
 const RAW: &str = "音频原文";
 const CLEANED: &str = "使用维伯耳语。";
 const FINAL: &str = "使用ViberWhisper。";
@@ -106,7 +106,7 @@ fn service(count: usize, fail_last: bool) -> Service {
 
 fn document(url: &str) -> ConfigDocument {
     let mut document: ConfigDocument =
-        serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        serde_json::from_str(include_str!("../../config.example.json")).unwrap();
     document.inference.api.transcription.api_url = format!("{url}/stt");
     document.inference.api.transcription.model = "audio-fixture".into();
     document.transcription.prompt = Some("main audio instructions".into());
@@ -197,7 +197,7 @@ fn ordinary_metadata_records_short_policy_but_literal_overrides_and_http_do_not(
     // Metadata must describe the actual production candidate, not just its normal branch;
     // explicit prompt-file/no-prompt candidates must never inherit default short examples.
     let mut document: ConfigDocument =
-        serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        serde_json::from_str(include_str!("../../config.example.json")).unwrap();
     document.post_process.enabled = false;
     document.post_process.preheat_enabled = false;
     document.dictation.enabled = true;
@@ -365,8 +365,7 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
         .map(|(_, body)| serde_json::from_slice::<Value>(body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(cleanup[..2], cleanup[2..]);
-    let bundled: Value =
-        serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+    let bundled: Value = serde_json::from_str(include_str!("../../config.example.json")).unwrap();
     assert_eq!(
         cleanup[0]["messages"][0]["content"],
         bundled["post_process"]["prompt"]

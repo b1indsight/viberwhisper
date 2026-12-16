@@ -5,6 +5,7 @@ mod history;
 mod input;
 mod platform;
 mod postprocess;
+#[path = "../prompt_lab/mod.rs"]
 mod prompt_lab;
 mod session;
 mod text;

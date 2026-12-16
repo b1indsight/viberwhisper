@@ -103,17 +103,9 @@ src/
   session.rs                 — Shared SessionId value type
   text.rs                    — Shared language-aware transcription text merge
   history.rs                 — Bounded JSONL transcription history persistence and tail repair
-  prompt_lab.rs              — STT prompt-lab domain facade and exports
-  prompt_lab/
-    capture.rs               — Session WAV archive worker and raw-STT sample publication
-    dataset.rs               — Versioned samples, correction, validation, and scoring identity
-    metrics.rs               — Versioned WER alignment and proper-noun matching
-    regression.rs            — Fresh full-dataset STT execution and canonical JSON reports
-    review.rs                — Coding-agent review validation and final threshold gates
   core.rs                    — Process entry points, logging, CLI dispatch, config/convert workflows
   core/
     listener.rs              — Recording and listener configuration assembly
-    prompt_lab.rs            — Dataset capture, regression, and agent-review CLI assembly
     config.rs                — Config facade, typed field selection, errors, and safe value types
     config/
       document.rs            — Strict v3 configuration document
@@ -164,6 +156,17 @@ src/
   postprocess.rs             — Processor/session enums, typed config/errors, pass-through state
   postprocess/
     llm.rs                   — LlmPostProcessor with conservative and preheat sessions
+prompt_lab/                  — STT prompt-lab module loaded by src/lib.rs
+  mod.rs                     — Module declarations and exports
+  cli.rs                     — Prompt-lab subcommands and argument parsing tests
+  command.rs                 — Dataset capture, regression, and agent-review CLI assembly
+  capture.rs                 — Session WAV archive worker and raw-STT sample publication
+  dataset.rs                 — Versioned samples, correction, validation, and scoring identity
+  metrics.rs                 — Versioned WER alignment and proper-noun matching
+  production.rs              — Isolated desktop recognition for evaluation
+  realtime.rs                — Realtime scenarios and assertions
+  regression.rs              — Fresh full-dataset STT execution and canonical JSON reports
+  review.rs                  — Coding-agent review validation and final threshold gates
 docs/
   architecture/              — Module-level design docs
   plan/                      — Feature implementation plans

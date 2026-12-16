@@ -1,12 +1,18 @@
+//! Dataset capture, prompt evaluation, and review for `viberwhisper prompt-lab`.
+
 mod capture;
+mod cli;
+mod command;
 mod dataset;
 mod metrics;
-pub(crate) mod production;
-pub(crate) mod realtime;
+mod production;
+mod realtime;
 mod regression;
 mod review;
 
 pub(crate) use capture::PromptLabCapture;
+pub(crate) use cli::PromptLabCommand;
+pub(crate) use command::handle;
 pub(crate) use dataset::{
     CaptureTranscription, DatasetStore, ProperNounAnnotation, ReferenceStatus, ScoringDataset,
     SttSnapshot,

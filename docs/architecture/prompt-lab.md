@@ -12,16 +12,21 @@ One prompt-lab process owns a dataset at a time.
 ## Modules
 
 ```text
-src/prompt_lab.rs
-src/prompt_lab/
+prompt_lab/
+  mod.rs           — module declarations and exports
+  cli.rs           — prompt-lab subcommands and arguments
+  command.rs       — CLI/config/backend assembly
   capture.rs       — session-owned archive worker and sample publication
   dataset.rs       — strict manifests/sidecars, correction, validation, scoring digest
   metrics.rs       — versioned WER alignment and proper-noun matching
   production.rs    — paced WAV input, isolated state and desktop recognition owners
+  realtime.rs      — Realtime scenarios, assertions and reporting
   regression.rs    — fresh WAV execution, report contract, shared review rules, comparison
   review.rs        — coding-agent input identity/coverage validation and report completion
-src/core/prompt_lab.rs — CLI/config/backend assembly
 ```
+
+The library loads the repository-level `prompt_lab/mod.rs` from `src/lib.rs` via `#[path]`.
+This keeps `crate::prompt_lab` in the same crate as the desktop recognition code it exercises.
 
 The domain modules contain no winit or native platform types. Ordinary evaluation prepares and
 reloads its isolated configuration before resolving `ListenerConfig`, constructs the same
