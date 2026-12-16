@@ -66,7 +66,7 @@ impl OfflineDictation {
                         .await?,
                 );
             }
-            let connection = connection.as_mut().unwrap();
+            let connection = &mut *connection;
             let mut memory = Memory::frozen(self.settings.memory.clone());
             let mut recording = Recording::new(crate::audio::segment::Segmentation::Fixed);
             for chunk in chunks {

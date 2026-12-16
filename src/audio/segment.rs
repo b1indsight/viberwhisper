@@ -4,6 +4,7 @@ use super::vad::{FrameScore, SPEECH_THRESHOLD, StreamingVad};
 
 // 25 consecutive 32 ms frames protect ordinary breaths while allowing early submission.
 const PAUSE_FRAMES: usize = 25;
+const MIN_PAUSE_SEGMENT_SECS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Segmentation {
@@ -123,7 +124,11 @@ impl Segmenter {
             }
             let reason = if self.open_samples == self.max_samples {
                 Some(CutReason::Limit)
-            } else if self.speech_seen && self.quiet_frames >= PAUSE_FRAMES {
+            } else if self.step.is_empty()
+                && self.open_samples >= self.rate as usize * MIN_PAUSE_SEGMENT_SECS
+                && self.speech_seen
+                && self.quiet_frames >= PAUSE_FRAMES
+            {
                 Some(CutReason::Pause)
             } else {
                 None
@@ -334,9 +339,27 @@ mod tests {
     }
 
     #[test]
+    fn early_pause_waits_for_two_seconds_per_segment_or_resumed_speech() {
+        // A short word and 800 ms of quiet must not trigger a standalone request.
+        // Resuming just before two seconds must restart the quiet interval.
+        let mut scores = [0.0; 130];
+        scores[0] = 0.9;
+        assert!(scripted(317, &scores[..40]).is_empty());
+        scores[64] = 0.9;
+        for packet in [1, 317, 3200, 65_000] {
+            assert_eq!(scripted(packet, &scores), [32_000, 64_000]);
+        }
+        scores[60] = 0.9;
+        assert_eq!(
+            scripted(317, &scores),
+            [(90_usize * 512).div_ceil(320) * 320]
+        );
+    }
+
+    #[test]
     fn breaths_do_not_cut_and_resumed_speech_restarts_the_pause() {
         for quiet_frames in [6, 12, 18, 24] {
-            let mut scores = vec![0.2, 0.7];
+            let mut scores = vec![0.7; 65];
             scores.extend(vec![0.1999; quiet_frames]);
             scores.push(0.2);
             scores.extend(vec![0.1999; 25]);

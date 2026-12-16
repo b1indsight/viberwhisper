@@ -41,6 +41,18 @@ pub(crate) fn contains_audible_window(chunk: &WavChunk) -> Result<bool, hound::E
     }
 }
 
+/// Check resampled mono PCM before reconnecting a live audio stream.
+pub(crate) fn audible_pcm(samples: &[i16], rate: u32) -> bool {
+    let window = (u64::from(rate) * ANALYSIS_WINDOW_MS).div_ceil(1000).max(1);
+    any_active_window(
+        samples
+            .iter()
+            .map(|&sample| Ok(f64::from(sample) / 32768.0)),
+        window as usize,
+    )
+    .expect("in-memory PCM cannot fail to decode")
+}
+
 fn any_active_window(
     samples: impl Iterator<Item = Result<f64, hound::Error>>,
     window_samples: usize,

@@ -113,8 +113,9 @@ short recordings and the final tail of longer files use their remaining frames.
 ## Desktop Pause Boundaries
 
 The HTTP recorder and Realtime recognition worker use `Segmenter` in `PauseAware` mode. After speech evidence
-(probability ≥0.2), 25 consecutive low-probability 32 ms frames close a segment (800 ms of
-analyzed quiet). Renewed speech resets the quiet counter. Pure silence cannot repeatedly trigger
+(probability ≥0.2), a pause cut requires both 25 consecutive low-probability 32 ms frames
+(800 ms of analyzed quiet) and at least two seconds of source samples in the current segment.
+Both conditions are checked at analysis step boundaries. Stop flushes shorter tails immediately. Renewed speech resets the quiet counter. Pure silence cannot repeatedly trigger
 pause cuts. These are acoustic estimates, not sentence or tone classification; a long thinking
 pause can still split a sentence. The threshold remains an internal initial value, not a setting.
 
@@ -193,10 +194,10 @@ from an old `SessionId` are ignored after stop or session replacement. On stop, 
 200 ms wait remains before stream destruction. The remaining PCM vector is then moved out of
 the mutex without copying, and complete slices plus the final tail are encoded outside the lock.
 `RecorderStopOutcome::Stopped` therefore owns `Vec<WavChunk>` rather than file paths.
-If desktop dictation stops in its first second before any microphone callback delivers
-samples, it finishes quietly with no chunks. The interval excludes stream teardown.
-Longer recordings with no samples still produce an input warning, as do fixed-mode
-recordings without input. Overflow and encoding errors remain failures regardless of duration.
+Desktop dictation finishes quietly when no samples arrive, regardless of elapsed time.
+The CPAL error callback latches a stream fault and wakes the listener even before the first
+sample. Stop checks it after teardown and preserves encodable audio captured before the fault.
+Overflow, encoding failures and empty fixed-mode capture still report warnings.
 
 Desktop HTTP and Realtime retain a bounded 60-second native PCM buffer. For HTTP this includes
 the current, not-yet-emitted segment; there is no second PCM accumulator or completed-audio queue

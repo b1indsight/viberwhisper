@@ -91,6 +91,14 @@ impl TranscriberConfig {
     }
 }
 
+fn request_error(error: reqwest::Error) -> TranscribeError {
+    if error.is_timeout() {
+        TranscribeError::Timeout
+    } else {
+        TranscribeError::Network(error.without_url().to_string())
+    }
+}
+
 /// Generic HTTP-based transcriber compatible with OpenAI-style multipart audio endpoints.
 ///
 /// Initialized from config via `api_key`, `transcription_api_url`, and `model`.
@@ -181,14 +189,10 @@ impl ApiTranscriber {
         if let ApiAuth::Bearer(secret) = &self.auth {
             request = request.bearer_auth(secret.expose());
         }
-        let response = request
-            .send()
-            .map_err(|e| TranscribeError::Network(e.without_url().to_string()))?;
+        let response = request.send().map_err(request_error)?;
 
         let status = response.status();
-        let body = response
-            .text()
-            .map_err(|e| TranscribeError::Network(e.without_url().to_string()))?;
+        let body = response.text().map_err(request_error)?;
 
         #[cfg(feature = "diagnostic-logs")]
         logging::model_event(
@@ -208,11 +212,11 @@ impl ApiTranscriber {
         }
 
         let json: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| TranscribeError::Network(format!("invalid JSON response: {e}")))?;
+            .map_err(|e| TranscribeError::InvalidResponse(format!("invalid JSON response: {e}")))?;
         let text = json["text"]
             .as_str()
             .ok_or_else(|| {
-                TranscribeError::Network("text field not found in response".to_string())
+                TranscribeError::InvalidResponse("text field not found in response".to_string())
             })?
             .trim()
             .to_string();

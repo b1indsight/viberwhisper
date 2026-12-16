@@ -2,7 +2,8 @@
 //! Enable `dev-tools` on the library dependency.
 
 pub use crate::audio::{
-    WavChunk, WavChunkReader, chunk::encode_i16_wav, prepare_for_transcription, replay_wav,
+    WavChunk, WavChunkReader, chunk::encode_i16_wav, prepare_for_transcription,
+    recorder::InputFault, replay_wav,
 };
 pub use crate::core::{
     config::{ConfigDocument, ConfigStore, SecretValue, config_dir},

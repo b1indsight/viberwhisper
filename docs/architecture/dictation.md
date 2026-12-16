@@ -123,9 +123,10 @@ without a service request. An inconclusive energy check retains the frame. From 
 retained frame onward, all pauses and tails stay on the recording timeline.
 
 Desktop `Recording` applies the shared pause-aware segmenter to 24 kHz PCM before appending
-each contiguous slice. After speech evidence, 800 ms of consecutive analyzed quiet can close a
-segment; 30 seconds (or the canonical byte capacity) always closes it first, and stop flushes
-the nonempty tail. No overlap, trimming or text deduplication is introduced. Acoustic VAD does
+each contiguous slice. After speech evidence, a pause cut requires at least 48,000 source
+samples in this segment and 800 ms of consecutive analyzed quiet. The stop tail can be shorter.
+The hard limit remains 30 seconds or the canonical byte capacity, whichever comes first.
+Adjacent segments preserve all retained samples without overlap. Acoustic VAD does
 not determine sentence meaning or tone. Endpoint failures degrade to fixed cuts for that recording.
 `turn_detection` remains null: the client owns all commits, prefix declarations and cleanup.
 Raw capture, offline conversion and explicit scenario diagnostics retain fixed boundaries;
@@ -170,9 +171,12 @@ vocabulary before trimming runtime content. Empty dynamic-only topics cannot evi
 
 `response.done` must be completed and match the final text before delivery/learning. Validated text
 is retained before deleting both audio and vocabulary items and awaiting their deletion events.
-Cleanup errors/timeouts retire the connection and return completed text as a partial failure,
-without learning from the recording. Silent segments clear audio and delete their text item;
-recordings without audio create neither. Cancellation resolves pending item acknowledgements,
+In live dictation a failed cleanup retires the connection. A validated result remains
+confirmable. Invalid results still count as failed segments. A silent tail can finish locally
+after a disconnect, and subsequent speech opens a fresh socket without replaying prior segments.
+Offline conversion and explicit diagnostics propagate cleanup errors.
+Silent segments clear audio and delete their text item. Audio-free
+recordings create neither. Cancellation resolves pending item acknowledgements,
 uses the same cleanup, and never replays an ambiguous audio commit. Reconnects declare full input
 with fresh IDs. Cache misses and shorter common prefixes do not change the input sent; text-item
 deletion makes no assumption about whether the server retains token-verified KV checkpoints.

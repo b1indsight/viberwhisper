@@ -135,6 +135,7 @@ pub(super) struct ListenerApplication {
     finalization: Option<FinalizationTask>,
     permission_guidance: PermissionGuidance,
     preview: NativePreview,
+    start_error: Option<SessionId>,
     pending_preview: Option<PendingPreview>,
     streaming_preview: Option<StreamingPreview>,
     pending_restart: Option<PendingRestart>,
@@ -203,6 +204,7 @@ impl ListenerApplication {
                 let _ = preview_proxy.send_event(AppEvent::Preview(event));
             })),
             pending_preview: None,
+            start_error: None,
             streaming_preview: None,
             pending_restart: None,
         }
@@ -508,6 +510,13 @@ impl ListenerApplication {
     }
 
     fn handle_preview_event(&mut self, event_loop: &ActiveEventLoop, event: PreviewEvent) {
+        if self.start_error == Some(event.session_id)
+            && matches!(event.action, PreviewAction::Cancel)
+        {
+            self.preview.close();
+            self.start_error = None;
+            return;
+        }
         if matches!(event.action, PreviewAction::Cancel)
             && self
                 .streaming_preview
@@ -573,9 +582,10 @@ impl ListenerApplication {
         }
 
         loop {
-            if self.recorder.streaming_overflowed() {
-                self.orchestrator
-                    .fail_session(session_id, "Recorder backlog exceeded its capacity");
+            if self.recorder.input_interrupted() {
+                // Stop collects pending audio and checks the final fault after teardown.
+                self.drive_session(event_loop, SessionEvent::StopRequested);
+                return;
             }
             if let Some(error) = self.orchestrator.recording_error(session_id) {
                 error!(session_id = session_id.0, %error, "Stopping failed recording");
@@ -644,6 +654,9 @@ impl ListenerApplication {
 
     /// Start resources in order, cleaning up the matching sessions when a step fails.
     fn start_session(&mut self, session_id: SessionId) -> SessionEvent {
+        if self.start_error.take().is_some() {
+            self.preview.close();
+        }
         let session_id = match self.recorder.start_recording(session_id) {
             RecorderStartOutcome::Started { session_id } => session_id,
             RecorderStartOutcome::AlreadyRecording {
@@ -670,6 +683,16 @@ impl ListenerApplication {
                     session_id = session_id.0,
                     error, "Failed to start recording session"
                 );
+                // No delivery worker exists yet. Esc or the next hotkey dismisses this bubble.
+                if matches!(self.output, ListenerOutput::Delivery { .. }) {
+                    match self.preview.show_streaming(session_id, "", "", None, true) {
+                        Ok(()) => {
+                            self.start_error = Some(session_id);
+                            self.preview.show_error("无法启动录音，请检查麦克风和录音权限。\n按 Esc 关闭或重新开始录音。", false);
+                        }
+                        Err(error) => error!(%error, "Could not display microphone startup error"),
+                    }
+                }
                 return SessionEvent::SessionStartFailed { session_id, error };
             }
         };
@@ -768,15 +791,12 @@ impl ListenerApplication {
                 chunks,
                 warning,
             } => {
-                if let Some(warning) = warning.as_deref() {
+                if let Some(warning) = warning {
+                    warn!(session_id = session_id.0, %warning, "Recorder stopped with a warning");
                     // Raw capture retains its log-only recorder warnings.
                     if matches!(self.output, ListenerOutput::Delivery { .. }) {
-                        self.orchestrator.fail_session(session_id, warning);
+                        self.orchestrator.mark_input_incomplete(session_id, warning);
                     }
-                    warn!(
-                        session_id = session_id.0,
-                        warning, "Recorder stopped with a warning"
-                    );
                 }
                 for chunk in chunks {
                     #[cfg(feature = "dev-tools")]
@@ -1152,7 +1172,9 @@ mod tests {
                     partial_text: partial.into(),
                 },
                 SessionError::InputFailure {
-                    error: "private-provider-error".into(),
+                    error: crate::audio::recorder::InputFault::Processing(
+                        "private-provider-error".into(),
+                    ),
                     partial_text: partial.into(),
                 },
             ] {
@@ -1170,8 +1192,35 @@ mod tests {
             Ok(String::new().into()),
             Ok(" \n".to_owned().into()),
             Err(SessionError::NoChunks),
+            Err(SessionError::Cancelled),
         ] {
             assert!(super::finish_transcription(result, &processor).is_none());
+        }
+
+        // A rejected key and a broken network need different next steps.
+        // No provider-supplied body may appear in the native error bubble.
+        for (error, hint) in [
+            (
+                TranscribeError::Api {
+                    status: 401,
+                    body: "secret".into(),
+                },
+                "API 密钥",
+            ),
+            (TranscribeError::Network("secret".into()), "网络"),
+            (
+                TranscribeError::InvalidResponse("secret".into()),
+                "无法解析",
+            ),
+        ] {
+            let prepared = super::finish_transcription(
+                Err(SessionError::RecognitionFailure(error)),
+                &processor,
+            )
+            .unwrap();
+            let warning = prepared.warning.unwrap();
+            assert!(warning.contains(hint));
+            assert!(!warning.contains("secret"));
         }
     }
 

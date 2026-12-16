@@ -358,7 +358,7 @@ impl SetupVerifier for NativeVerifier {
                 ..
             } => {
                 if let Some(warning) = warning {
-                    return Err(warning);
+                    return Err(warning.to_string());
                 }
                 chunks.extend(final_chunks);
             }

@@ -240,14 +240,17 @@ The scoring policy is versioned as `stt-prompt-scoring-v2`:
 
 ## Two-Phase JSON Report
 
-A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-recognition-reference-text-v1`
-for Realtime's natural-language references, or `desktop-recognition-short-audio-v1` for HTTP,
+A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-realtime-min-segment-v2`
+for Realtime or `desktop-http-min-segment-v2` for HTTP,
 credential-free saved-settings and normalized-initial-memory hashes, and the existing scoring fields.
 Only the candidate audio-prompt fields are excluded from the saved-settings hash. This conservatively
 requires other saved settings to match, including settings unused by a selected backend. It adds
 no worker clocks, acknowledgment protocol, stage traces or Memory replay. Historical schema-1/2
 reports remain readable, including `desktop-recognition-v1`; they cannot serve as a baseline for
 the new threshold/gate policy. Schema-3 reports from the withdrawn broader implementation require a rerun.
+Both v2 policies enforce the two-second minimum for pause cuts. Realtime also skips leading silent frames.
+Reports using `desktop-recognition-reference-text-v1` or `desktop-recognition-short-audio-v1`
+remain readable but cannot serve as v2 baselines.
 The new policy cannot compare with STT-only or explicit diagnostic execution, or with different
 settings/initial memory. These checks run before recognition requests; rerun a compatible baseline.
 

@@ -16,10 +16,17 @@ use std::fmt;
 pub enum TranscribeError {
     /// The API returned an HTTP error response (4xx or 5xx).
     Api { status: u16, body: String },
-    /// A network, I/O, or response-parsing error.
+    /// A network or I/O error.
     Network(String),
-    /// The chunk did not reach a terminal state before the convergence timeout.
-    /// Produced by the session orchestrator, never by a transcriber itself.
+    /// The provider rejected a Realtime operation without an HTTP status.
+    Service(String),
+    /// The provider sent a malformed or unusable result.
+    InvalidResponse(String),
+    /// Audio arrived faster than the bounded recognition queue could drain.
+    Backlog,
+    /// Local audio processing or worker failure.
+    Internal(String),
+    /// A request or convergence deadline elapsed.
     Timeout,
 }
 
@@ -30,7 +37,11 @@ impl fmt::Display for TranscribeError {
                 write!(f, "API error {}: {}", status, body)
             }
             TranscribeError::Network(msg) => write!(f, "Network error: {}", msg),
-            TranscribeError::Timeout => write!(f, "Convergence timeout"),
+            TranscribeError::Service(msg) => write!(f, "Service error: {msg}"),
+            TranscribeError::InvalidResponse(msg) => write!(f, "Invalid response: {msg}"),
+            TranscribeError::Backlog => write!(f, "Audio backlog exceeded its bounded capacity"),
+            TranscribeError::Internal(msg) => write!(f, "Internal error: {msg}"),
+            TranscribeError::Timeout => write!(f, "Transcription timeout"),
         }
     }
 }

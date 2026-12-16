@@ -98,7 +98,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 delete_segment(&mut socket, &audio).await;
             }
         });
-        let mut connection = Connection::connect(&settings, None).await.unwrap();
+        let mut connection = Some(Connection::connect(&settings, None).await.unwrap());
         let wav = speech_frame();
         let (rate, speech) = crate::audio::decode_mono(&wav).unwrap();
         let voice = PcmResampler::new(rate, 24_000)
@@ -145,9 +145,11 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
             .unwrap()
             .push(&speech, true)
             .unwrap();
-        let mut pcm = speech.clone();
-        pcm.extend(vec![0; 48_000]);
-        pcm.extend(speech);
+        // Quiet after a short word would previously commit before two seconds.
+        // The second word is a sub-second stop tail and must still be delivered.
+        let mut pcm = speech[..14_400].to_vec();
+        pcm.resize(48_000, 0);
+        pcm.extend_from_slice(&speech[..19_200]);
         let (listener, settings) = listen().await;
         let server = tokio::spawn(async move {
             let mut socket = accept_session(&listener).await;
@@ -176,7 +178,7 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
             }
             segments
         });
-        let mut connection = Connection::connect(&settings, None).await.unwrap();
+        let mut connection = Some(Connection::connect(&settings, None).await.unwrap());
         let mut recording = Recording::new(mode);
         let mut memory = Memory::frozen(Default::default());
         for packet in pcm.chunks(8191) {
@@ -207,7 +209,8 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
             "never trim, overlap or upload the next segment early"
         );
         if mode == Segmentation::PauseAware {
-            assert!((72_000..120_000).contains(&segments[0].len()));
+            assert_eq!(segments[0].len(), 48_000);
+            assert_eq!(segments[1].len(), 19_200);
             assert_eq!(recording.text(None), "repeat repeat");
         }
     }
@@ -348,6 +351,54 @@ async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
     .await
     .unwrap()
     .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_cleanup_failure_retires_the_socket_without_losing_following_speech() {
+    // A server can drop the clear acknowledgement during a long pause. The
+    // next word must use a fresh socket without resending the first word.
+    let (listener, settings) = listen().await;
+    let server = tokio::spawn(async move {
+        for id in ["first", "second"] {
+            let mut socket = accept_session(&listener).await;
+            commit_segment(&mut socket, id).await;
+            let request = expect_event(&mut socket, "response.create").await;
+            complete_response(
+                &mut socket,
+                &request,
+                id,
+                &json!({"memory_candidates":[],"context":"未知语境","text":id}).to_string(),
+            )
+            .await;
+            delete_segment(&mut socket, id).await;
+            if id == "first" {
+                declare_prefix(&mut socket, "silence").await;
+                expect_event(&mut socket, "input_audio_buffer.clear").await;
+                socket.close(None).await.unwrap();
+            }
+        }
+    });
+    let result = timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let engine =
+                SessionOrchestrator::new_realtime(settings, None, None, Some("en".into())).unwrap();
+            let id = SessionId(1);
+            engine.start_session(id).unwrap();
+            engine.on_chunk_ready(id, speech_frame());
+            engine.on_chunk_ready(
+                id,
+                crate::audio::chunk::encode_i16_wav(&vec![0; 35 * 16_000], 16_000).unwrap(),
+            );
+            engine.on_chunk_ready(id, speech_frame());
+            engine.finish_session(id)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.unwrap(), "first second");
     server.await.unwrap();
 }
 
@@ -534,19 +585,22 @@ async fn disconnect_after_completed_response_preserves_only_validated_text() {
         let path = directory.path().join("memory.json");
         let engine =
             SessionOrchestrator::new_realtime(settings, None, Some(path.clone()), None).unwrap();
-        let error = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let id = SessionId(1);
             engine.start_session(id).unwrap();
             engine.on_chunk_ready(id, speech_frame());
-            engine.finish_session(id).unwrap_err()
+            engine.finish_session(id)
         })
         .await
         .unwrap();
-        let SessionError::PartialFailure { partial_text, .. } = error else {
-            panic!("expected cleanup/validation failure")
-        };
-        assert_eq!(partial_text, if valid { "已完成。" } else { "" });
-        assert!(!path.exists(), "cleanup failure must not commit memory");
+        if valid {
+            assert_eq!(result.unwrap(), "已完成。");
+        } else {
+            assert!(
+                matches!(result, Err(SessionError::PartialFailure { partial_text, .. }) if partial_text.is_empty())
+            );
+        }
+        assert!(!path.exists(), "unconfirmed text must not commit memory");
         server.await.unwrap();
     }
 }
@@ -634,8 +688,12 @@ async fn completed_segment_survives_faults_but_not_user_cancellation() {
                 SessionError::Routing(SessionRoutingError::NoActiveSession { .. })
             ));
         } else {
-            let SessionError::PartialFailure { partial_text, .. } = error else {
-                panic!("expected partial failure");
+            let partial_text = match (stop, error) {
+                (Stop::RecorderFailure, SessionError::InputFailure { partial_text, .. })
+                | (Stop::QueueOverflow, SessionError::PartialFailure { partial_text, .. }) => {
+                    partial_text
+                }
+                other => panic!("unexpected fault: {other:?}"),
             };
             assert_eq!(partial_text, "保留这一段。", "{stop:?}");
         }
@@ -741,7 +799,11 @@ async fn provisional_text_precedes_completion_but_only_validated_final_text_is_d
                 assert_eq!(progress.latest(), transcript.text);
                 drop(transcript); // No confirmation: no history/memory side effect.
             }
-            (_, Err(SessionError::PartialFailure { partial_text, .. })) => {
+            ("cancelled", Err(SessionError::Cancelled)) => {}
+            (
+                "incomplete" | "mismatched_final",
+                Err(SessionError::PartialFailure { partial_text, .. }),
+            ) => {
                 assert!(partial_text.is_empty())
             }
             other => panic!("unexpected stream outcome: {other:?}"),

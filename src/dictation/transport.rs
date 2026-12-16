@@ -1,5 +1,6 @@
 #[cfg(feature = "diagnostic-logs")]
 use crate::core::{config::SecretValue, logging};
+use crate::transcriber::TranscribeError;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -89,8 +90,12 @@ impl Connection {
         )
         .await
         .context("Realtime connection timeout")?
-        .map_err(|_| {
-            anyhow::anyhow!("Realtime WebSocket handshake failed (check endpoint/authentication)")
+        .map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => TranscribeError::Api {
+                status: response.status().as_u16(),
+                body: String::new(),
+            },
+            _ => TranscribeError::Network("Realtime WebSocket handshake failed".into()),
         })?;
         let mut connection = Self {
             socket,
@@ -155,7 +160,7 @@ impl Connection {
                 .socket
                 .next()
                 .await
-                .context("Realtime connection closed")??
+                .ok_or_else(|| TranscribeError::Network("Realtime connection closed".into()))??
             {
                 Message::Text(text) => {
                     let event: Value =
@@ -169,13 +174,15 @@ impl Connection {
                             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .take(80)
                             .collect();
-                        bail!(
+                        bail!(TranscribeError::Service(format!(
                             "Realtime server rejected an operation ({code}); check protocol compatibility"
-                        );
+                        )));
                     }
                     return Ok(event);
                 }
-                Message::Close(_) => bail!("Realtime connection closed"),
+                Message::Close(_) => bail!(TranscribeError::Network(
+                    "Realtime connection closed".into()
+                )),
                 Message::Ping(_) => self.socket.flush().await?,
                 Message::Pong(_) => {}
                 _ => bail!("unsupported Realtime binary event"),
@@ -226,7 +233,7 @@ impl Connection {
             .socket
             .next()
             .await
-            .context("Realtime connection closed")??
+            .ok_or_else(|| TranscribeError::Network("Realtime connection closed".into()))??
         {
             Message::Text(text) => {
                 let event: Value =
@@ -245,7 +252,9 @@ impl Connection {
                 }
                 Ok(())
             }
-            Message::Close(_) => bail!("Realtime connection closed"),
+            Message::Close(_) => bail!(TranscribeError::Network(
+                "Realtime connection closed".into()
+            )),
             Message::Ping(_) => {
                 self.socket.flush().await?;
                 Ok(())
