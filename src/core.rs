@@ -5,7 +5,6 @@ pub mod config;
 pub(crate) mod listener;
 pub(crate) mod logging;
 pub mod orchestrator;
-mod prompt_lab;
 pub(crate) mod recognition;
 pub mod recording_session;
 
@@ -61,9 +60,6 @@ pub fn run() -> Result<()> {
         Some(Commands::Convert { input, output }) => {
             handle_convert(&input, output.as_deref())?;
         }
-        Some(Commands::PromptLab { action }) => {
-            prompt_lab::handle(action)?;
-        }
     }
 
     Ok(())
@@ -105,14 +101,6 @@ fn run_listener_with_setup() -> Result<()> {
         crate::ui::listener::run_with_config(config)?;
     }
     Ok(())
-}
-
-fn load_config() -> Result<(ConfigStore, ConfigDocument)> {
-    let store = ConfigStore::discover()?;
-    let document = store
-        .load()?
-        .context("configuration is missing; run setup first")?;
-    Ok((store, document))
 }
 
 fn handle_config(action: ConfigAction) -> Result<()> {

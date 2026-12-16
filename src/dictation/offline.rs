@@ -1,14 +1,16 @@
 //! Fixed-context evaluation and WAV conversion; never reads or writes live memory.
 use super::{config::DictationConfig, engine::Recording, memory::Memory, transport::Connection};
+#[cfg(feature = "dev-tools")]
+use crate::transcriber::TranscriberMetadata;
 use crate::{
     audio::WavChunk,
     core::config::SecretValue,
-    transcriber::{TranscribeError, Transcriber, TranscriberMetadata},
+    transcriber::{TranscribeError, Transcriber},
 };
 use anyhow::Result;
 use std::{path::Path, sync::Mutex};
 
-pub(crate) struct OfflineDictation {
+pub struct OfflineDictation {
     settings: DictationConfig,
     key: Option<SecretValue>,
     runtime: tokio::runtime::Runtime,
@@ -34,6 +36,7 @@ impl OfflineDictation {
         })
     }
 
+    #[cfg(feature = "dev-tools")]
     pub fn metadata(&self) -> TranscriberMetadata {
         TranscriberMetadata {
             endpoint: self.settings.url.clone(),

@@ -14,18 +14,20 @@ const MAX_CANDIDATES: usize = 8;
 
 /// A model candidate whose source range was validated once at the JSON boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub text: String,
     pub span: Range<usize>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct DictationResult {
+pub struct DictationResult {
     pub text: String,
     pub context: Option<String>,
     pub memory_candidates: Vec<Candidate>,
     /// Protocol validity is separate from whether a name is safe to correct or learn.
+    #[cfg(any(test, feature = "dev-tools"))]
     pub metadata_valid: bool,
+    #[cfg(any(test, feature = "dev-tools"))]
     pub raw: Value,
 }
 
@@ -55,7 +57,9 @@ impl DictationResult {
                 text: body.to_owned(),
                 context: None,
                 memory_candidates: Vec::new(),
+                #[cfg(any(test, feature = "dev-tools"))]
                 metadata_valid: false,
+                #[cfg(any(test, feature = "dev-tools"))]
                 raw: serde_json::json!({ "text": body }),
             }
         } else {
@@ -82,7 +86,7 @@ impl DictationResult {
             memory_candidates: Value,
         }
         let raw = parse_model_object(text)?;
-        let wire: Wire = serde_json::from_value(raw.clone())?;
+        let wire = Wire::deserialize(&raw)?;
         ensure!(!wire.text.contains('\0'), "invalid text");
         let context = wire
             .context
@@ -100,17 +104,20 @@ impl DictationResult {
             .filter(|name| valid_term(name))
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let (candidates, prefix_valid) = locate_candidates(&wire.text, &names);
+        let (candidates, _prefix_valid) = locate_candidates(&wire.text, &names);
+        #[cfg(any(test, feature = "dev-tools"))]
         let metadata_valid = if wire.context.as_str() == Some(UNKNOWN_CONTEXT) {
             wire.memory_candidates.as_array().is_some_and(Vec::is_empty)
         } else {
-            items.is_some_and(|items| items.len() == names.len()) && prefix_valid
+            items.is_some_and(|items| items.len() == names.len()) && _prefix_valid
         };
         Ok(Self {
             text: wire.text,
             context,
             memory_candidates: candidates,
+            #[cfg(any(test, feature = "dev-tools"))]
             metadata_valid,
+            #[cfg(any(test, feature = "dev-tools"))]
             raw,
         })
     }

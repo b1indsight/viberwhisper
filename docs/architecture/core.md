@@ -124,11 +124,9 @@ No subcommand runs the recording listener. Other commands are:
 | `config check` | Resolve the listener API configuration and report construction issues |
 | `config list/get/set` | Use canonical dotted keys from the single field catalog |
 | `convert <wav>` | Resolve the configured API backend and transcribe a WAV file |
-| `prompt-lab record` | Reuse native recording controls to archive WAV/raw-STT sample pairs |
-| `prompt-lab sample list/show/correct` | Inspect and curate human references and proper nouns |
-| `prompt-lab dataset validate` | Verify dataset schemas, WAV readability, paths, and digests |
-| `prompt-lab evaluate` | Freshly transcribe every ready WAV and write local metrics to JSON |
-| `prompt-lab report apply-review` | Validate coding-agent scores and finalize all three gates |
+
+The separate [prompt-lab development tool](prompt-lab.md) owns recording datasets,
+evaluation and report commands. It opts into library interfaces through `dev-tools`.
 
 `config set` parses the canonical field type and saves the updated document without running cross-field business validation. This permits incremental configuration; `config check` or the command that consumes the API configuration reports incomplete runtime configuration. Secret and schema fields, plus `transcription.prompt` and `post_process.prompt`, are read-only. Legacy aliases are rejected.
 

@@ -8,16 +8,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{SttSnapshot, dataset::sha256_bytes};
-use crate::{
-    core::{
-        config::{ConfigDocument, ConfigStore},
-        listener::ListenerConfig,
-        orchestrator::{SessionError, SessionOrchestrator},
-        recognition::{RecognitionConfig, finish_transcription},
-    },
-    dictation::Progress,
-    postprocess::{PostProcessConfig, PostProcessor},
-    session::SessionId,
+use viberwhisper::development::{
+    ConfigDocument, ConfigStore, ListenerConfig, PostProcessConfig, PostProcessor, Progress,
+    RecognitionConfig, SessionError, SessionId, SessionOrchestrator, finish_transcription,
 };
 
 /// Comparison identity excludes the candidate audio prompt and contains no credentials/state.
@@ -101,13 +94,13 @@ impl Runner {
                 prompt: Some(settings.prompt()),
                 short_prompt: settings.short_prompt(),
                 temperature: 0.0,
-                input_layout: Some(crate::dictation::INPUT_LAYOUT.into()),
+                input_layout: Some(viberwhisper::development::INPUT_LAYOUT.into()),
             },
         };
         let memory = directory.path().join("dictation-memory.json");
         let owns_memory =
             recognition.is_realtime() || matches!(&config.post_process, PostProcessConfig::Llm(_));
-        crate::dictation::copy_memory(
+        viberwhisper::development::copy_memory(
             source_memory.filter(|_| owns_memory),
             memory.clone(),
             config.memory.clone(),
@@ -164,11 +157,13 @@ impl Runner {
             tracing::warn!(%error, "Evaluation session could not start");
             return (None, Some("recognition session could not start".into()));
         }
-        if let Err(error) =
-            crate::audio::replay_wav(path, session, self.streaming, &cancelled, |chunk| {
-                self.orchestrator.on_chunk_ready(session, chunk)
-            })
-            && self.orchestrator.recording_error(session).is_none()
+        if let Err(error) = viberwhisper::development::replay_wav(
+            path,
+            session,
+            self.streaming,
+            &cancelled,
+            |chunk| self.orchestrator.on_chunk_ready(session, chunk),
+        ) && self.orchestrator.recording_error(session).is_none()
         {
             self.orchestrator.fail_session(session, &error.to_string());
         }

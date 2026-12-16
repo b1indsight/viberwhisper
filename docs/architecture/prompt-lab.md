@@ -12,16 +12,28 @@ One prompt-lab process owns a dataset at a time.
 ## Modules
 
 ```text
-src/prompt_lab.rs
-src/prompt_lab/
+prompt_lab/
+  main.rs          — command-line entry point and logging
+  cli.rs           — prompt-lab subcommands and arguments
+  command.rs       — CLI/config/backend assembly
   capture.rs       — session-owned archive worker and sample publication
   dataset.rs       — strict manifests/sidecars, correction, validation, scoring digest
   metrics.rs       — versioned WER alignment and proper-noun matching
   production.rs    — paced WAV input, isolated state and desktop recognition owners
+  realtime.rs      — Realtime scenarios, assertions and reporting
   regression.rs    — fresh WAV execution, report contract, shared review rules, comparison
   review.rs        — coding-agent input identity/coverage validation and report completion
-src/core/prompt_lab.rs — CLI/config/backend assembly
 ```
+
+The root Cargo package registers `prompt_lab/main.rs` as the `prompt-lab` binary.
+It imports `viberwhisper::development` and shares the desktop application's lockfile.
+The binary requires `dev-tools`, so default builds skip it. Use `cargo lab --help` at
+the repository root to enable that feature and run the tool.
+
+The library's opt-in `development` module exposes recording, replay and recognition APIs.
+For `record`, the tool supplies a `RecordingSink` that owns dataset storage and detaches a
+finalizer for each stopped session. The native listener hands it the raw recognition result
+on a worker thread. All sample, scoring and report formats belong to the tool.
 
 The domain modules contain no winit or native platform types. Ordinary evaluation prepares and
 reloads its isolated configuration before resolving `ListenerConfig`, constructs the same
@@ -154,7 +166,7 @@ Cases reset connection and memory; steps reuse them and learn only from successf
 ```
 
 Replace the ID and assertions with the actual recording's requirements and include all ready IDs.
-A [two-step fixture](../../tests/fixtures/prompt-lab/realtime-cases.json) illustrates seeded history,
+A [two-step fixture](../../prompt_lab/fixtures/realtime-cases.json) illustrates seeded history,
 learning support and expiration; replace its `first`/`second` IDs before running against your dataset.
 `seed.observations` entries have `recording`, `segment`, `at`, `context`, `text`, `terms` (the same
 shape as long-term terms). Seed recording names cannot begin with `sample:`. Future timestamps,

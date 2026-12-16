@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Only configured terms belong in the frozen prefix; learned state never changes these bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StablePrefix {
+pub struct StablePrefix {
     contexts: Vec<StableContext>,
 }
 
@@ -118,7 +118,7 @@ impl Snapshot {
 /// The declared prefix and inline runtime reference; item IDs stay outside model text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PromptInput {
+pub struct PromptInput {
     pub stable: StablePrefix,
     pub dynamic: Snapshot,
 }

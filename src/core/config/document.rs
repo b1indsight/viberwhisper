@@ -13,11 +13,11 @@ pub struct ConfigDocument {
     pub(super) schema_version: u32,
     pub(crate) input: InputSection,
     pub(crate) audio: AudioSection,
-    pub(crate) transcription: TranscriptionSection,
+    pub transcription: TranscriptionSection,
     pub(crate) post_process: PostProcessSection,
     pub(crate) inference: InferenceSection,
     #[serde(default)]
-    pub(crate) dictation: crate::dictation::config::DictationConfig,
+    pub dictation: crate::dictation::config::DictationConfig,
     #[serde(skip, default = "default_secrets")]
     pub(super) secrets: Arc<dyn SecretSource>,
 }
@@ -44,7 +44,7 @@ impl ConfigDocument {
         self.dictation.legacy_short_prompt = None;
     }
 
-    pub(crate) fn dictation_key(&self) -> Option<super::SecretValue> {
+    pub fn dictation_key(&self) -> Option<super::SecretValue> {
         if self.dictation.api_key_env.is_empty() {
             return None;
         }
@@ -62,11 +62,11 @@ impl ConfigDocument {
         document
     }
 
-    pub(crate) fn set_transcription_api_key(&mut self, value: Option<String>) {
+    pub fn set_transcription_api_key(&mut self, value: Option<String>) {
         self.inference.api.transcription.api_key = value;
     }
 
-    pub(crate) fn set_post_process_api_key(&mut self, value: Option<String>) {
+    pub fn set_post_process_api_key(&mut self, value: Option<String>) {
         self.inference.api.post_process.api_key = value;
     }
 }
@@ -145,11 +145,11 @@ pub(crate) struct AudioSection {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct TranscriptionSection {
-    pub(crate) language: Option<String>,
-    pub(crate) prompt: Option<String>,
+pub struct TranscriptionSection {
+    pub language: Option<String>,
+    pub prompt: Option<String>,
     #[serde(deserialize_with = "deserialize_finite_f32")]
-    pub(crate) temperature: f32,
+    pub temperature: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

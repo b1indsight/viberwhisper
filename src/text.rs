@@ -2,7 +2,7 @@
 ///
 /// Chinese languages are joined without a separator. All other languages use
 /// a single space. Empty segments are ignored.
-pub(crate) fn merge_texts(texts: &[String], language: Option<String>) -> String {
+pub fn merge_texts(texts: &[String], language: Option<String>) -> String {
     texts
         .iter()
         .filter(|text| !text.is_empty())

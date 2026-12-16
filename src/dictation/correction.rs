@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Replacement {
+pub struct Replacement {
     pub from: String,
     pub to: String,
 }

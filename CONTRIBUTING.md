@@ -100,25 +100,35 @@ cargo run --locked --features integration --bin viberwhisper-preview -- \
 
 ## STT Prompt 回归调试
 
-采集测试样本时使用现有托盘与 Hold/Toggle 热键：
+`prompt-lab` 与桌面程序共用仓库根目录的 `Cargo.toml` 和 `Cargo.lock`。
+默认构建跳过这个工具。在仓库根目录用 `cargo lab` 运行，它会自动启用 `dev-tools`，
+并把后续参数传给 `prompt-lab`。
 
 ```bash
-viberwhisper prompt-lab record --dataset /path/to/my-stt-dataset
+cargo lab --help
+cargo test --locked --features dev-tools --bin prompt-lab
+cargo clippy --locked --features dev-tools --all-targets -- -D warnings
+```
+
+采集测试样本时使用现有托盘与 Hold/Toggle 热键。
+
+```bash
+cargo lab record --dataset /path/to/my-stt-dataset
 
 # 查看、校正并验证样本
-viberwhisper prompt-lab sample list --dataset /path/to/my-stt-dataset --status pending
-viberwhisper prompt-lab sample show --dataset /path/to/my-stt-dataset <sample-id>
-viberwhisper prompt-lab sample correct --dataset /path/to/my-stt-dataset <sample-id> \
+cargo lab sample list --dataset /path/to/my-stt-dataset --status pending
+cargo lab sample show --dataset /path/to/my-stt-dataset <sample-id>
+cargo lab sample correct --dataset /path/to/my-stt-dataset <sample-id> \
   --reference-file expected.txt --proper-nouns-file proper-nouns.json
-viberwhisper prompt-lab dataset validate --dataset /path/to/my-stt-dataset
+cargo lab dataset validate --dataset /path/to/my-stt-dataset
 
 # 用临时候选 prompt 全量重跑所有 ready 历史录音
-viberwhisper prompt-lab evaluate --dataset /path/to/my-stt-dataset \
+cargo lab evaluate --dataset /path/to/my-stt-dataset \
   --prompt-file candidate.txt \
   --max-wer-percent 8 --min-llm-score 95 --min-proper-noun-percent 98
 
 # 将编码代理给出的逐样本语义复核应用到同一份报告
-viberwhisper prompt-lab report apply-review \
+cargo lab report apply-review \
   --report /path/to/my-stt-dataset/runs/<run-id>.json \
   --review /path/to/<run-id>.agent-review.json
 ```

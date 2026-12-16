@@ -3,7 +3,7 @@ use anyhow::Result;
 use tokio::sync::oneshot;
 
 #[derive(Debug)]
-pub(crate) struct Transcript {
+pub struct Transcript {
     pub text: String,
     pub confirmation: Option<Confirmation>,
 }
@@ -18,7 +18,7 @@ impl From<String> for Transcript {
 }
 
 #[derive(Debug)]
-pub(crate) struct Confirmation(oneshot::Sender<String>);
+pub struct Confirmation(oneshot::Sender<String>);
 
 impl Confirmation {
     pub(crate) fn channel() -> (Self, oneshot::Receiver<String>) {

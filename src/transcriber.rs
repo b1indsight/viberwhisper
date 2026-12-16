@@ -1,7 +1,8 @@
 pub mod api;
 #[cfg(test)]
 pub use api::MockTranscriber;
-pub(crate) use api::TranscriberMetadata;
+#[cfg(feature = "dev-tools")]
+pub use api::TranscriberMetadata;
 pub use api::{ApiTranscriber, Transcriber, TranscriberConfig};
 
 use std::fmt;

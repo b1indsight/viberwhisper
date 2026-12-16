@@ -17,7 +17,8 @@ pub(crate) use input::{PromptInput, StablePrefix};
 
 /// Normalize all retained state into isolated storage, without saving to the source.
 /// Recovery matches the live recognition and cleanup owners, including disabled memory.
-pub(crate) fn copy_memory(
+#[cfg(feature = "dev-tools")]
+pub fn copy_memory(
     source: Option<PathBuf>,
     destination: PathBuf,
     settings: MemoryConfig,
@@ -33,7 +34,7 @@ pub(crate) fn copy_memory(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Observation {
+pub struct Observation {
     pub recording: String,
     pub segment: usize,
     pub at: u64,
@@ -74,7 +75,7 @@ struct MemoryFile {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SupportedTerm {
+pub struct SupportedTerm {
     #[serde(flatten)]
     pub term: LongTerm,
     pub supporting_recordings: usize,
@@ -82,13 +83,13 @@ pub(crate) struct SupportedTerm {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub contexts: Vec<Context>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Context {
+pub struct Context {
     pub id: String,
     pub label: String,
     pub long_term: Vec<LongTerm>,
@@ -190,6 +191,7 @@ impl Memory {
     }
 
     /// Build isolated evaluation state; seed validation belongs to the explicit evaluation boundary.
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(super) fn seeded(settings: MemoryConfig, observations: Vec<Observation>, at: u64) -> Self {
         let mut memory = Self {
             path: None,
@@ -202,6 +204,7 @@ impl Memory {
         memory
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(super) fn observation_count(&self) -> usize {
         self.observations.len()
     }

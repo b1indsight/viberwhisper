@@ -14,8 +14,10 @@ use super::segment::{Segmentation, Segmenter};
 use super::{AudioConfig, max_frames_per_chunk};
 use crate::session::SessionId;
 
+#[cfg(any(test, feature = "dev-tools"))]
 mod replay;
-pub(crate) use replay::replay_wav;
+#[cfg(feature = "dev-tools")]
+pub use replay::replay_wav;
 
 #[derive(Debug)]
 enum RecorderError {

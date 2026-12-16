@@ -29,7 +29,7 @@ This is a **cross-platform (macOS + Windows)** project:
 7. **Text Injection**: Output recognized text at the current cursor position on macOS and Windows
 8. **System Tray UI**: Status indicator (idle/recording), left-click recording toggle, and right-click history/exit menu
 9. **Setup and CLI Utilities**: First-run/on-demand setup plus config management and offline WAV transcription commands
-10. **STT Prompt Regression**: Capture paired WAV/reference datasets, rerun all ready audio with a temporary prompt, and finalize JSON metrics with coding-agent semantic review
+10. **STT Prompt Regression**: Use the separate prompt-lab development tool to capture paired WAV/reference datasets, rerun all ready audio with a temporary prompt, and finalize JSON metrics with coding-agent semantic review
 11. **Packaging and Release Automation**: CI workflows plus app bundle / installer release support
 
 ### User Flow
@@ -53,6 +53,10 @@ cargo test             # Run tests
 cargo test <test_name> # Run a specific test
 cargo clippy           # Check for linting errors
 cargo fmt              # Format code
+
+# Development tool (requires the dev-tools feature, enabled by cargo lab)
+cargo lab --help
+cargo test --locked --features dev-tools --bin prompt-lab
 ```
 
 ### Version Control Commands
@@ -90,6 +94,7 @@ src/
     viberwhisper-app.rs      — Feature-gated Windows GUI-subsystem desktop entry point
     viberwhisper-preview.rs  — Integration-feature native preview demo and held-Enter smoke fixture
   lib.rs                     — Crate module root and public CLI/desktop application entry exports
+  development.rs             — Opt-in dev-tools API for recording, replay, and evaluation
   ui.rs                      — Desktop interaction module declarations
   ui/
     listener.rs              — Platform-action loop, session effects, transcription delivery
@@ -103,17 +108,9 @@ src/
   session.rs                 — Shared SessionId value type
   text.rs                    — Shared language-aware transcription text merge
   history.rs                 — Bounded JSONL transcription history persistence and tail repair
-  prompt_lab.rs              — STT prompt-lab domain facade and exports
-  prompt_lab/
-    capture.rs               — Session WAV archive worker and raw-STT sample publication
-    dataset.rs               — Versioned samples, correction, validation, and scoring identity
-    metrics.rs               — Versioned WER alignment and proper-noun matching
-    regression.rs            — Fresh full-dataset STT execution and canonical JSON reports
-    review.rs                — Coding-agent review validation and final threshold gates
   core.rs                    — Process entry points, logging, CLI dispatch, config/convert workflows
   core/
     listener.rs              — Recording and listener configuration assembly
-    prompt_lab.rs            — Dataset capture, regression, and agent-review CLI assembly
     config.rs                — Config facade, typed field selection, errors, and safe value types
     config/
       document.rs            — Strict v3 configuration document
@@ -164,6 +161,17 @@ src/
   postprocess.rs             — Processor/session enums, typed config/errors, pass-through state
   postprocess/
     llm.rs                   — LlmPostProcessor with conservative and preheat sessions
+prompt_lab/                  — Feature-gated prompt-lab binary in the root Cargo package
+  main.rs                    — CLI entry point and module declarations
+  cli.rs                     — Prompt-lab subcommands and argument parsing tests
+  command.rs                 — Dataset capture, regression, and agent-review CLI assembly
+  capture.rs                 — Session WAV archive worker and raw-STT sample publication
+  dataset.rs                 — Versioned samples, correction, validation, and scoring identity
+  metrics.rs                 — Versioned WER alignment and proper-noun matching
+  production.rs              — Isolated desktop recognition for evaluation
+  realtime.rs                — Realtime scenarios and assertions
+  regression.rs              — Fresh full-dataset STT execution and canonical JSON reports
+  review.rs                  — Coding-agent review validation and final threshold gates
 docs/
   architecture/              — Module-level design docs
   plan/                      — Feature implementation plans

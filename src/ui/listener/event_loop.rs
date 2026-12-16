@@ -13,7 +13,7 @@ use super::permission::PermissionGuidance;
 use super::platform_session_event;
 use crate::audio::{AudioRecorder, RecorderStartOutcome, RecorderStopOutcome};
 use crate::core::config::ConfigStore;
-use crate::core::orchestrator::{SessionError, SessionOrchestrator};
+use crate::core::orchestrator::SessionOrchestrator;
 use crate::core::recognition::finish_transcription;
 use crate::core::recording_session::{
     RecordingSessionMachine, RecordingState, SessionEffect, SessionEvent,
@@ -26,7 +26,6 @@ use crate::platform::{
     PreviewEvent, PreviewRect,
 };
 use crate::postprocess::PostProcessor;
-use crate::prompt_lab::{CaptureTranscription, PromptLabCapture, SttSnapshot};
 use crate::session::SessionId;
 use crate::ui::preview::{
     CaptureStage, FinalizationGate, PendingPreview, PreviewCommand, PreviewUpdate,
@@ -147,10 +146,8 @@ pub(super) enum ListenerOutput {
         post_processor: Arc<PostProcessor>,
         history: Option<HistoryStore>,
     },
-    Capture {
-        capture: Box<PromptLabCapture>,
-        stt: SttSnapshot,
-    },
+    #[cfg(feature = "dev-tools")]
+    Capture(Box<dyn crate::development::RecordingSink>),
 }
 
 impl ListenerOutput {
@@ -166,33 +163,19 @@ impl ListenerOutput {
         }
     }
 
-    pub(super) fn capture(capture: PromptLabCapture, stt: SttSnapshot) -> Self {
-        Self::Capture {
-            capture: Box::new(capture),
-            stt,
-        }
-    }
-
-    fn start_session(&mut self, session_id: SessionId) -> Result<(), String> {
-        match self {
-            Self::Delivery { .. } => Ok(()),
-            Self::Capture { capture, .. } => capture
-                .start_now(session_id)
-                .map_err(|error| error.to_string()),
-        }
-    }
-
+    #[cfg(feature = "dev-tools")]
     fn archive_chunk(&mut self, session_id: SessionId, chunk: &crate::audio::WavChunk) {
-        if let Self::Capture { capture, .. } = self
-            && let Err(error) = capture.push(session_id, chunk.clone())
+        if let Self::Capture(sink) = self
+            && let Err(error) = sink.push(session_id, chunk.clone())
         {
             error!(session_id = session_id.0, error = %error, "Failed to archive audio chunk");
         }
     }
 
+    #[cfg(feature = "dev-tools")]
     fn cancel_session(&mut self, session_id: SessionId) {
-        if let Self::Capture { capture, .. } = self {
-            capture.cancel(session_id);
+        if let Self::Capture(sink) = self {
+            sink.cancel(session_id);
         }
     }
 }
@@ -631,10 +614,12 @@ impl ListenerApplication {
                         }
                     }
                     SessionEffect::SubmitChunk { session_id, chunk } => {
+                        #[cfg(feature = "dev-tools")]
                         self.output.archive_chunk(session_id, &chunk);
                         self.orchestrator.on_chunk_ready(session_id, chunk);
                     }
                     SessionEffect::CancelRecorder { session_id } => {
+                        #[cfg(feature = "dev-tools")]
                         self.output.cancel_session(session_id);
                         let outcome = self.recorder.cancel_recording(session_id);
                         debug!(
@@ -665,6 +650,7 @@ impl ListenerApplication {
                 requested_session_id,
                 active_session_id,
             } => {
+                #[cfg(feature = "dev-tools")]
                 self.output.cancel_session(active_session_id);
                 self.cancel_recorder(active_session_id);
                 self.abort_orchestrator(active_session_id);
@@ -697,15 +683,13 @@ impl ListenerApplication {
         } else {
             None
         };
-        let started = match &progress {
-            Some(progress) => self
-                .orchestrator
-                .start_session_with_progress(session_id, Some(progress.clone())),
-            None => self.orchestrator.start_session(session_id),
-        };
+        let started = self
+            .orchestrator
+            .start_session_with_progress(session_id, progress.clone());
         if let Err(error) = started {
             // The new recorder and the existing orchestrator may belong to different sessions.
             self.cancel_recorder(session_id);
+            #[cfg(feature = "dev-tools")]
             self.output.cancel_session(error.active);
             self.abort_orchestrator(error.active);
             error!(
@@ -719,47 +703,40 @@ impl ListenerApplication {
             };
         }
 
-        match self.output.start_session(session_id) {
-            Ok(()) => {
-                if let Some(progress) = progress {
-                    self.streaming_preview = Some(StreamingPreview {
-                        session_id,
-                        progress,
-                        destination: None,
-                        shown: false,
-                    });
-                }
-                if matches!(self.output, ListenerOutput::Delivery { .. }) {
-                    let (stop, receiver) = mpsc::channel();
-                    let (commands, events) = mpsc::channel();
-                    let gate = Arc::new(FinalizationGate::new());
-                    self.finalization = Some(FinalizationTask {
-                        session_id,
-                        gate: gate.clone(),
-                        stop: Some(stop.clone()),
-                        commands: Some(commands.clone()),
-                        stopped_at: None,
-                        stop_captured: false,
-                    });
-                    self.spawn_delivery_worker(
-                        session_id,
-                        gate,
-                        (stop, receiver),
-                        (commands, events),
-                    );
-                }
-                SessionEvent::SessionStarted { session_id }
-            }
-            Err(error) => {
+        #[cfg(feature = "dev-tools")]
+        if let ListenerOutput::Capture(sink) = &mut self.output {
+            if let Err(error) = sink.start(session_id) {
                 self.cancel_recorder(session_id);
                 self.abort_orchestrator(session_id);
-                error!(
-                    session_id = session_id.0,
-                    error, "Failed to start prompt-lab capture"
-                );
-                SessionEvent::SessionStartFailed { session_id, error }
+                error!(session_id = session_id.0, %error, "Failed to start raw recording");
+                return SessionEvent::SessionStartFailed {
+                    session_id,
+                    error: error.to_string(),
+                };
             }
+            return SessionEvent::SessionStarted { session_id };
         }
+        if let Some(progress) = progress {
+            self.streaming_preview = Some(StreamingPreview {
+                session_id,
+                progress,
+                destination: None,
+                shown: false,
+            });
+        }
+        let (stop, receiver) = mpsc::channel();
+        let (commands, events) = mpsc::channel();
+        let gate = Arc::new(FinalizationGate::new());
+        self.finalization = Some(FinalizationTask {
+            session_id,
+            gate: gate.clone(),
+            stop: Some(stop.clone()),
+            commands: Some(commands.clone()),
+            stopped_at: None,
+            stop_captured: false,
+        });
+        self.spawn_delivery_worker(session_id, gate, (stop, receiver), (commands, events));
+        SessionEvent::SessionStarted { session_id }
     }
 
     fn cancel_recorder(&mut self, session_id: SessionId) {
@@ -802,6 +779,7 @@ impl ListenerApplication {
                     );
                 }
                 for chunk in chunks {
+                    #[cfg(feature = "dev-tools")]
                     self.output.archive_chunk(session_id, &chunk);
                     self.orchestrator.on_chunk_ready(session_id, chunk);
                 }
@@ -833,51 +811,26 @@ impl ListenerApplication {
             let _ = stop.send(());
             return;
         }
-        let gate = Arc::new(FinalizationGate::new());
-        self.finalization = Some(FinalizationTask {
-            session_id,
-            gate: Arc::clone(&gate),
-            stop: None,
-            commands: None,
-            stopped_at: Some(stopped_at),
-            stop_captured: false,
-        });
-
         match &mut self.output {
             ListenerOutput::Delivery { .. } => {
                 unreachable!("delivery worker starts with recording")
             }
-            ListenerOutput::Capture { capture, stt } => {
-                let capture_session = capture.take(session_id);
-                let stt = stt.clone();
+            #[cfg(feature = "dev-tools")]
+            ListenerOutput::Capture(sink) => {
+                self.finalization = Some(FinalizationTask {
+                    session_id,
+                    gate: Arc::new(FinalizationGate::new()),
+                    stop: None,
+                    commands: None,
+                    stopped_at: Some(stopped_at),
+                    stop_captured: false,
+                });
+                let finalize = sink.take_finalizer(session_id);
                 let orchestrator = Arc::clone(&self.orchestrator);
                 let proxy = self.proxy.clone();
                 spawn_finalization_worker(
                     session_id,
-                    move || {
-                        let transcription =
-                            capture_transcription(orchestrator.finish_session(session_id), stt);
-                        match capture_session {
-                            Ok(capture_session) => match capture_session.finish(transcription) {
-                                Ok(sample) => info!(
-                                    sample_id = %sample.id,
-                                    audio_path = %sample.audio_path.display(),
-                                    sidecar_path = %sample.sidecar_path.display(),
-                                    "Prompt-lab sample captured"
-                                ),
-                                Err(error) => error!(
-                                    session_id = session_id.0,
-                                    error = %error,
-                                    "Failed to finalize prompt-lab capture"
-                                ),
-                            },
-                            Err(error) => error!(
-                                session_id = session_id.0,
-                                error = %error,
-                                "Prompt-lab capture session was unavailable"
-                            ),
-                        }
-                    },
+                    move || finalize(orchestrator.finish_session(session_id)),
                     move |session_id| {
                         let _ = proxy.send_event(AppEvent::FinalizationFinished { session_id });
                     },
@@ -895,13 +848,14 @@ impl ListenerApplication {
         (wake, stop): (mpsc::Sender<()>, mpsc::Receiver<()>),
         (commands, events): (mpsc::Sender<PreviewCommand>, mpsc::Receiver<PreviewCommand>),
     ) {
-        let ListenerOutput::Delivery {
-            typer,
-            post_processor,
-            history,
-        } = &self.output
-        else {
-            return;
+        let (typer, post_processor, history) = match &self.output {
+            ListenerOutput::Delivery {
+                typer,
+                post_processor,
+                history,
+            } => (typer, post_processor, history),
+            #[cfg(feature = "dev-tools")]
+            ListenerOutput::Capture(_) => return,
         };
         let orchestrator = Arc::clone(&self.orchestrator);
         let post_processor = Arc::clone(post_processor);
@@ -993,35 +947,10 @@ impl ApplicationHandler<AppEvent> for ListenerApplication {
         self.pending_restart = None;
         self.cancel_finalization();
         self.orchestrator.shutdown();
-        if let ListenerOutput::Delivery { post_processor, .. } = &self.output {
-            post_processor.shutdown();
-        }
-    }
-}
-
-fn capture_transcription(
-    result: Result<String, SessionError>,
-    stt: SttSnapshot,
-) -> CaptureTranscription {
-    match result {
-        Ok(text) if text.is_empty() => CaptureTranscription::failed("STT returned empty text", stt),
-        Ok(text) => CaptureTranscription::success(text, stt),
-        Err(error) => {
-            let partial_text = match &error {
-                SessionError::PartialFailure { partial_text, .. }
-                | SessionError::InputFailure { partial_text, .. }
-                | SessionError::ConvergenceTimeout { partial_text, .. }
-                    if !partial_text.is_empty() =>
-                {
-                    Some(partial_text.clone())
-                }
-                _ => None,
-            };
-            let message = error.to_string();
-            match partial_text {
-                Some(text) => CaptureTranscription::partial(text, message, stt),
-                None => CaptureTranscription::failed(message, stt),
-            }
+        match &self.output {
+            ListenerOutput::Delivery { post_processor, .. } => post_processor.shutdown(),
+            #[cfg(feature = "dev-tools")]
+            ListenerOutput::Capture(_) => {}
         }
     }
 }
@@ -1035,14 +964,12 @@ mod tests {
 
     use crate::core::recording_session::{RecordingSessionMachine, RecordingState, SessionEvent};
     use crate::input::typer::TextTyper;
-    use crate::prompt_lab::SttSnapshot;
     use crate::session::SessionId;
     use crate::transcriber::TranscribeError;
 
     use super::{
         FinalizationGate, FinalizationTask, PendingRestart, StreamingPreview,
-        capture_transcription, finalization_completion_event, spawn_finalization_worker,
-        take_pending_restart_event,
+        finalization_completion_event, spawn_finalization_worker, take_pending_restart_event,
     };
 
     #[test]
@@ -1110,18 +1037,6 @@ mod tests {
             assert_eq!(visible.as_deref(), expected);
         }
         assert_eq!(operations, [false, true, true]); // Show once, then two updates.
-    }
-
-    fn stt_snapshot() -> SttSnapshot {
-        SttSnapshot {
-            input_layout: None,
-            endpoint: "https://api.example.test/v1/audio/transcriptions".to_string(),
-            model: "whisper-test".to_string(),
-            language: Some("zh".to_string()),
-            temperature: 0.0,
-            prompt: Some("候选提示词".to_string()),
-            short_prompt: None,
-        }
     }
 
     #[test]
@@ -1258,42 +1173,6 @@ mod tests {
         ] {
             assert!(super::finish_transcription(result, &processor).is_none());
         }
-    }
-
-    #[test]
-    fn capture_transcription_preserves_raw_success_without_post_processing() {
-        let result = capture_transcription(Ok(" 原始转写 ".to_string()), stt_snapshot());
-
-        assert_eq!(result.text.as_deref(), Some(" 原始转写 "));
-        assert!(result.error.is_none());
-    }
-
-    #[test]
-    fn capture_transcription_keeps_partial_text_and_failure_details() {
-        let result = capture_transcription(
-            Err(crate::core::orchestrator::SessionError::PartialFailure {
-                errors: vec![(0, TranscribeError::Network("request failed".to_string()))],
-                partial_text: "部分结果".to_string(),
-            }),
-            stt_snapshot(),
-        );
-
-        assert_eq!(result.text.as_deref(), Some("部分结果"));
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("1 chunk(s) failed")
-        );
-    }
-
-    #[test]
-    fn capture_transcription_records_empty_success_as_failure() {
-        let result = capture_transcription(Ok(String::new()), stt_snapshot());
-
-        assert!(result.text.is_none());
-        assert_eq!(result.error.as_deref(), Some("STT returned empty text"));
     }
 
     struct CountingTyper(AtomicUsize);

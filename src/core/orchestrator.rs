@@ -250,12 +250,13 @@ impl SessionOrchestrator {
         })
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn start_session(&self, session_id: SessionId) -> Result<(), SessionStartError> {
         self.start_session_with_progress(session_id, None)
     }
 
     /// Desktop callers may observe provisional text without changing final-result ownership.
-    pub(crate) fn start_session_with_progress(
+    pub fn start_session_with_progress(
         &self,
         session_id: SessionId,
         progress: Option<Progress>,
@@ -318,16 +319,14 @@ impl SessionOrchestrator {
     }
 
     /// Close input and collect the selected worker's completed or partial result.
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn finish_session(&self, session_id: SessionId) -> Result<String, SessionError> {
         self.finish_for_delivery(session_id)
             .map(|transcript| transcript.text)
     }
 
     /// Desktop finalization retains the optional, single-use confirmation capability.
-    pub(crate) fn finish_for_delivery(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Transcript, SessionError> {
+    pub fn finish_for_delivery(&self, session_id: SessionId) -> Result<Transcript, SessionError> {
         match self
             .take_session(session_id)
             .map_err(SessionError::Routing)?
@@ -343,7 +342,7 @@ impl SessionOrchestrator {
         Ok(())
     }
 
-    pub(crate) fn recording_error(&self, session_id: SessionId) -> Option<String> {
+    pub fn recording_error(&self, session_id: SessionId) -> Option<String> {
         let inner = self.inner.lock().unwrap();
         match &inner
             .as_ref()
@@ -355,7 +354,7 @@ impl SessionOrchestrator {
         }
     }
 
-    pub(crate) fn fail_session(&self, session_id: SessionId, error: &str) {
+    pub fn fail_session(&self, session_id: SessionId, error: &str) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(active) = inner.as_mut().filter(|s| s.session_id == session_id) {
             match &mut active.worker {
@@ -370,7 +369,7 @@ impl SessionOrchestrator {
     }
 
     /// Stop recording and persist accepted Realtime feedback during normal exit.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         if let Some(session) = self.inner.lock().unwrap().take() {
             session.worker.abort();
         }

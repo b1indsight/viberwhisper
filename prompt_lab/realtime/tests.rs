@@ -16,7 +16,7 @@ fn fixture() -> RealtimeCases {
 fn documented_seeded_learning_and_expiration_fixture_is_valid() {
     let cases = RealtimeCases::read(Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/prompt-lab/realtime-cases.json"
+        "/prompt_lab/fixtures/realtime-cases.json"
     )))
     .unwrap();
     cases.validate(&["first".into(), "second".into()]).unwrap();
@@ -45,9 +45,9 @@ fn comparison_identity_includes_order_and_assertions_but_allows_different_seeds(
     seeded.cases[0]
         .seed
         .long_term
-        .push(crate::dictation::config::LongTerm {
+        .push(viberwhisper::development::LongTerm {
             context: "project".into(),
-            kind: crate::dictation::config::TermKind::ProperNoun,
+            kind: viberwhisper::development::TermKind::ProperNoun,
             text: "ViberWhisper".into(),
         });
     assert_eq!(
@@ -93,18 +93,18 @@ fn discarded_metadata_and_history_leaks_fail_local_checks() {
         "forbidden_text":["old secret"]
     }))
     .unwrap();
-    let segments = vec![crate::dictation::SegmentTrace {
+    let segments = vec![viberwhisper::development::SegmentTrace {
         prompt_input: None,
         index: 0,
         source_samples: 24_000,
-        input: crate::dictation::Snapshot { contexts: vec![] },
+        input: viberwhisper::development::Snapshot { contexts: vec![] },
         output: json!({"text":"old secret", "context":{"kind":"existing","id":"invented"},
             "memory_candidates":[{"kind":"proper_noun","text":"invented"}]}),
     }];
     let checks = expected.check(
-        &crate::dictation::Snapshot { contexts: vec![] },
+        &viberwhisper::development::Snapshot { contexts: vec![] },
         &segments,
-        &crate::dictation::Snapshot { contexts: vec![] },
+        &viberwhisper::development::Snapshot { contexts: vec![] },
         "old secret",
     );
     assert!(

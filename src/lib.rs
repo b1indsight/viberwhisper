@@ -1,11 +1,12 @@
 mod audio;
 mod core;
+#[cfg(feature = "dev-tools")]
+pub mod development;
 mod dictation;
 mod history;
 mod input;
 mod platform;
 mod postprocess;
-mod prompt_lab;
 mod session;
 mod text;
 mod transcriber;

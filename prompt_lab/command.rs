@@ -1,20 +1,26 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use super::listener::RecordingConfig;
-use super::load_config;
-use crate::core::cli::{
+use super::cli::{
     PromptLabCommand, PromptLabDatasetCommand, PromptLabReportCommand, PromptLabSampleCommand,
     PromptLabSampleStatus,
 };
-use crate::prompt_lab::{
-    DatasetStore, EvaluationReport, EvaluationRequest, ProperNounAnnotation, ReferenceStatus,
-    RunStatus, SttSnapshot, Thresholds, apply_review, evaluate,
+use crate::{
+    DatasetStore, EvaluationReport, EvaluationRequest, PromptLabCapture, ProperNounAnnotation,
+    ReferenceStatus, RunStatus, SttSnapshot, Thresholds, apply_review, evaluate,
 };
+use viberwhisper::development::{ConfigDocument, ConfigStore, config_dir};
 
-pub(super) fn handle(action: PromptLabCommand) -> Result<()> {
+fn load_config() -> Result<ConfigDocument> {
+    ConfigStore::discover()?
+        .load()?
+        .context("configuration is missing; run setup first")
+}
+
+/// Runs the requested prompt-lab workflow with the selected dataset or report.
+pub(crate) fn handle(action: PromptLabCommand) -> Result<()> {
     match action {
         PromptLabCommand::Record { dataset } => record(dataset),
         PromptLabCommand::Sample { action } => sample(action),
@@ -74,7 +80,7 @@ fn evaluate_command(command: EvaluateCommand) -> Result<()> {
         .as_deref()
         .map(EvaluationReport::read)
         .transpose()?;
-    let (_, document) = load_config()?;
+    let document = load_config()?;
     if command.realtime_cases.is_some() && !document.dictation.enabled {
         return Err(std::io::Error::other(
             "--realtime-cases requires the Realtime dictation backend",
@@ -89,24 +95,23 @@ fn evaluate_command(command: EvaluateCommand) -> Result<()> {
     let outcome = if let Some(path) = command.realtime_cases.as_deref() {
         // Explicit frozen-clock scenarios retain their separate diagnostic contract.
         let directory = tempfile::tempdir()?;
-        let document =
-            crate::prompt_lab::production::prepare_config(directory.path(), &document, prompt)?;
+        let document = crate::production::prepare_config(directory.path(), &document, prompt)?;
         let mut settings = document.dictation.clone();
         settings.memory.enabled = false;
         let short_prompt = settings.short_prompt();
-        let realtime = Some(crate::prompt_lab::realtime::RealtimeRun {
-            cases: crate::prompt_lab::realtime::RealtimeCases::read(path)?,
+        let realtime = Some(crate::realtime::RealtimeRun {
+            cases: crate::realtime::RealtimeCases::read(path)?,
             settings: settings.clone(),
             key: document.dictation_key(),
         });
-        let transcriber = crate::dictation::OfflineDictation::new(
+        let transcriber = viberwhisper::development::OfflineDictation::new(
             settings,
             document.dictation_key(),
             document.transcription.language.clone(),
         )?;
         let mut stt = SttSnapshot::from(transcriber.metadata());
         stt.short_prompt = short_prompt;
-        stt.input_layout = Some(crate::dictation::INPUT_LAYOUT.into());
+        stt.input_layout = Some(viberwhisper::development::INPUT_LAYOUT.into());
         evaluate(
             &dataset,
             &transcriber,
@@ -119,9 +124,9 @@ fn evaluate_command(command: EvaluateCommand) -> Result<()> {
             },
         )?
     } else {
-        let source = super::config::config_dir().map(|path| path.join("dictation-memory.json"));
-        let runner = crate::prompt_lab::production::Runner::new(&document, prompt, source)?;
-        crate::prompt_lab::evaluate_production(
+        let source = config_dir().map(|path| path.join("dictation-memory.json"));
+        let runner = crate::production::Runner::new(&document, prompt, source)?;
+        crate::evaluate_production(
             &dataset,
             &runner,
             EvaluationRequest {
@@ -185,9 +190,14 @@ fn report(action: PromptLabReportCommand) -> Result<()> {
 
 fn record(root: PathBuf) -> Result<()> {
     let dataset = DatasetStore::open_or_create(root)?;
-    let (_, document) = load_config()?;
-    let config = RecordingConfig::from_config(&document)?;
-    crate::ui::listener::run_capture(config, dataset)
+    let document = load_config()?;
+    viberwhisper::development::run_capture(&document, |metadata| {
+        tracing::info!("Saving raw audio and transcriptions without typing text");
+        Box::new(PromptLabCapture::new(
+            std::sync::Arc::new(dataset),
+            metadata.into(),
+        ))
+    })
 }
 
 fn sample(action: PromptLabSampleCommand) -> Result<()> {

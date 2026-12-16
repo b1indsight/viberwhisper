@@ -6,7 +6,7 @@ use super::{
 use crate::{
     dictation::{Confirmation, Transcript, config::DictationConfig},
     postprocess::PostProcessor,
-    transcriber::{ApiTranscriber, TranscriberConfig, TranscriberMetadata},
+    transcriber::{ApiTranscriber, TranscriberConfig},
 };
 use anyhow::Result;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 
 #[derive(Debug)]
-pub(crate) enum RecognitionConfig {
+pub enum RecognitionConfig {
     Http {
         transcriber: TranscriberConfig,
         orchestrator: OrchestratorConfig,
@@ -27,7 +27,7 @@ pub(crate) enum RecognitionConfig {
 }
 
 impl RecognitionConfig {
-    pub fn from_config(document: &ConfigDocument, raw_capture: bool) -> Result<Self> {
+    pub(crate) fn from_config(document: &ConfigDocument, raw_capture: bool) -> Result<Self> {
         if document.dictation.enabled && !raw_capture {
             document.dictation.validate()?;
             Ok(Self::Realtime {
@@ -47,13 +47,16 @@ impl RecognitionConfig {
     pub fn is_realtime(&self) -> bool {
         matches!(self, Self::Realtime { .. })
     }
-    pub fn metadata(&self) -> Option<TranscriberMetadata> {
+
+    #[cfg(feature = "dev-tools")]
+    pub(crate) fn metadata(&self) -> Option<crate::transcriber::TranscriberMetadata> {
         match self {
             Self::Http { transcriber, .. } => Some(transcriber.metadata()),
             _ => None,
         }
     }
-    pub fn build(self) -> Result<SessionOrchestrator> {
+
+    pub(crate) fn build(self) -> Result<SessionOrchestrator> {
         let path = super::config::config_dir().map(|p| p.join("dictation-memory.json"));
         self.build_with_memory_path(path)
     }
@@ -79,7 +82,7 @@ impl RecognitionConfig {
 
 /// Editable final text and the capability to learn only after successful acceptance.
 #[derive(Debug)]
-pub(crate) struct FinalizedTranscription {
+pub struct FinalizedTranscription {
     pub text: String,
     pub warning: Option<String>,
     pub confirmation: Option<Confirmation>,
@@ -96,7 +99,7 @@ impl From<(String, Option<String>)> for FinalizedTranscription {
 }
 
 /// Shared desktop finalization, retaining warnings when no text can be delivered.
-pub(crate) fn finish_transcription(
+pub fn finish_transcription(
     result: Result<Transcript, SessionError>,
     post_processor: &PostProcessor,
 ) -> Option<FinalizedTranscription> {

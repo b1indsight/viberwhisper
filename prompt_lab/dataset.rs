@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::transcriber::TranscriberMetadata;
+use viberwhisper::development::TranscriberMetadata;
 
 const DATASET_SCHEMA_VERSION: u32 = 1;
 const SAMPLE_SCHEMA_VERSION: u32 = 1;
@@ -823,7 +823,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn unix_time_ms() -> Result<u64> {
+pub(super) fn unix_time_ms() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| {
@@ -851,6 +851,47 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires VIBERWHISPER_VAD_DATASET pointing to a private prompt-lab dataset"]
+    fn ready_dataset_speech_survives_preprocessing() {
+        use viberwhisper::development::prepare_for_transcription;
+        let root = std::path::PathBuf::from(std::env::var_os("VIBERWHISPER_VAD_DATASET").unwrap());
+        assert!(
+            root.join("dataset.json").is_file(),
+            "use an existing dataset"
+        );
+        let store = DatasetStore::open_or_create(root).unwrap();
+        let samples = store.list_samples(Some(ReferenceStatus::Ready)).unwrap();
+        assert!(!samples.is_empty());
+        let mut rejected = Vec::new();
+        let mut elapsed = Vec::new();
+        for sample in &samples {
+            let chunks = viberwhisper::development::WavChunkReader::open(
+                &store.root().join(&sample.audio.path),
+            )
+            .unwrap();
+            let mut survived = false;
+            for chunk in chunks {
+                let chunk = chunk.unwrap();
+                let start = std::time::Instant::now();
+                survived |= prepare_for_transcription(&chunk).is_some();
+                elapsed.push(start.elapsed());
+            }
+            if !survived {
+                rejected.push(sample.id.clone());
+            }
+        }
+        elapsed.sort();
+        eprintln!(
+            "ready_samples={} rejected={} median={:?} max={:?}",
+            samples.len(),
+            rejected.len(),
+            elapsed[elapsed.len() / 2],
+            elapsed.last()
+        );
+        assert!(rejected.is_empty(), "ready speech rejected: {rejected:?}");
+    }
 
     fn write_test_wav(path: &Path) {
         let mut writer = WavWriter::create(

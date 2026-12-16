@@ -175,7 +175,7 @@ mode 由构造时固定，不能在复用的连接中悄悄切换协议。段内
   输入不来自现有捕获外，其余识别处理使用相同路径。此要求来自
   [本线程](https://ampcode.com/threads/T-01a1cbe1-2afc-7223-aefb-f732ddfbddcf)。
 - **查看结果：** 当前评估复用底层识别器与传输，但没有完整复用桌面会话：默认评估
-  在 [`transcribe_sample`](../../src/prompt_lab/regression.rs) 中逐块调用 `Transcriber`；
+  在 [`transcribe_sample`](../../prompt_lab/regression.rs) 中逐块调用 `Transcriber`；
   Realtime 的 [`OfflineDictation`](../../src/dictation/offline.rs) 和显式场景入口均使用
   `Segmentation::Fixed`，桌面 worker 使用 `PauseAware`。评估不调用桌面后处理及最终
   投递准备；普通评估关闭个人记忆，显式场景只使用独立种子，未走桌面确认闭环。

@@ -18,7 +18,7 @@ pub(crate) fn contains_speech_for_dictation(chunk: &WavChunk) -> Result<bool> {
 }
 
 /// Returns `None` for silence/non-speech, otherwise one immutable payload for all retries.
-pub(crate) fn prepare_for_transcription(chunk: &WavChunk) -> Option<WavChunk> {
+pub fn prepare_for_transcription(chunk: &WavChunk) -> Option<WavChunk> {
     prepare_with_vad(chunk, vad::contains_speech)
 }
 
@@ -137,45 +137,6 @@ mod tests {
             .with_speech(Some(true));
         assert!(!contains_speech_for_dictation(&silent).unwrap());
         assert!(prepare_with_vad(&silent, |_| panic!("silence must skip inference")).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires VIBERWHISPER_VAD_DATASET pointing to a private prompt-lab dataset"]
-    fn ready_dataset_speech_survives_preprocessing() {
-        use crate::prompt_lab::{DatasetStore, ReferenceStatus};
-        let root = std::path::PathBuf::from(std::env::var_os("VIBERWHISPER_VAD_DATASET").unwrap());
-        assert!(
-            root.join("dataset.json").is_file(),
-            "use an existing dataset"
-        );
-        let store = DatasetStore::open_or_create(root).unwrap();
-        let samples = store.list_samples(Some(ReferenceStatus::Ready)).unwrap();
-        assert!(!samples.is_empty());
-        let mut rejected = Vec::new();
-        let mut elapsed = Vec::new();
-        for sample in &samples {
-            let chunks =
-                crate::audio::WavChunkReader::open(&store.root().join(&sample.audio.path)).unwrap();
-            let mut survived = false;
-            for chunk in chunks {
-                let chunk = chunk.unwrap();
-                let start = std::time::Instant::now();
-                survived |= prepare_for_transcription(&chunk).is_some();
-                elapsed.push(start.elapsed());
-            }
-            if !survived {
-                rejected.push(sample.id.clone());
-            }
-        }
-        elapsed.sort();
-        eprintln!(
-            "ready_samples={} rejected={} median={:?} max={:?}",
-            samples.len(),
-            rejected.len(),
-            elapsed[elapsed.len() / 2],
-            elapsed.last()
-        );
-        assert!(rejected.is_empty(), "ready speech rejected: {rejected:?}");
     }
 
     #[test]

@@ -78,12 +78,14 @@ HTTP 路径按 `post_process.enabled` 决定是否整理文字；失败时回退
 分享日志前仍需检查内容；应用仅对 HTTP STT 的 endpoint 日志和网络错误移除 URL 凭据，
 不保证第三方响应正文或额外启用的依赖调试日志不含敏感信息。
 
-## STT Prompt 数据集与回归
+## 独立开发工具 prompt-lab
+
+桌面程序不包含评测命令。开发时可在仓库根目录单独运行工具。
 
 ```bash
-viberwhisper prompt-lab --help
-viberwhisper prompt-lab record --help
-viberwhisper prompt-lab evaluate --help
+cargo lab --help
+cargo lab record --help
+cargo lab evaluate --help
 ```
 
 `prompt-lab` 提供录音采集、参考文本校正、数据集验证、全量重跑和编码代理语义复核。

@@ -1,18 +1,15 @@
 //! Explicit, isolated Realtime scenarios and reproducible local assertions.
 use super::dataset::sha256_bytes;
-use crate::{
-    core::config::SecretValue,
-    dictation::{
-        DictationResult, MemorySeed, RealtimeEvaluator, Replay, SegmentTrace, Snapshot,
-        config::{DictationConfig, TermKind, valid_label, valid_term},
-    },
-};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+};
+use viberwhisper::development::{
+    DictationConfig, DictationResult, MemorySeed, RealtimeEvaluator, Replay, SecretValue,
+    SegmentTrace, Snapshot, TermKind, valid_label, valid_term,
 };
 
 pub(super) const POLICY: &str = "realtime-context-memory-v5";
@@ -461,7 +458,7 @@ impl RealtimeReport {
                         .map(|t| t.output["text"].as_str().unwrap_or_default().to_string())
                         .collect::<Vec<_>>();
                     ensure!(
-                        crate::text::merge_texts(&texts, language.clone()) == *text,
+                        viberwhisper::development::merge_texts(&texts, language.clone()) == *text,
                         "Realtime trace text mismatch"
                     );
                 }
