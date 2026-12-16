@@ -57,8 +57,18 @@ fn detector() -> Result<MutexGuard<'static, Detector>> {
         .map_err(|_| anyhow!("VAD lock poisoned"))
 }
 
+pub(super) enum ShortInput {
+    Accept,
+    Classify,
+}
+
 /// Serialized inference only; every channel starts with fresh recurrent state.
-pub(super) fn contains_speech(pcm: &DecodedWav) -> Result<bool> {
+pub(super) fn contains_speech(pcm: &DecodedWav, short_input: ShortInput) -> Result<bool> {
+    // Resampling rounds up and can turn a sub-frame tail into a full frame.
+    let frames = pcm.samples.len() / usize::from(pcm.spec.channels);
+    if matches!(short_input, ShortInput::Accept) && frames < frame_samples(pcm.spec.sample_rate) {
+        return Ok(true);
+    }
     for channel in 0..usize::from(pcm.spec.channels) {
         // Analyze separately so opposite-phase microphones cannot cancel speech.
         let samples: Vec<_> = pcm
@@ -211,9 +221,6 @@ fn classify_channel(
     samples: &[f32],
     mut predict: impl FnMut(&[f32]) -> Result<f32>,
 ) -> Result<bool> {
-    if samples.len() < FRAME {
-        return Ok(true);
-    }
     for frame in samples.chunks(FRAME) {
         let mut padded = [0.0; FRAME];
         padded[..frame.len()].copy_from_slice(frame);
@@ -345,7 +352,7 @@ mod tests {
         let mut actual = Vec::new();
         for packet in pcm.chunks(317) {
             actual.extend(streaming.push(packet).unwrap());
-            assert!(contains_speech(&decoded).unwrap());
+            assert!(contains_speech(&decoded, ShortInput::Classify).unwrap());
         }
         assert_eq!(actual, expected);
         assert!(actual.iter().any(|p| p.probability >= SPEECH_THRESHOLD));
@@ -357,8 +364,16 @@ mod tests {
     }
 
     #[test]
-    fn short_inputs_pass_and_partial_tail_speech_is_preserved() {
-        assert!(classify_channel(&[0.0; 100], |_| panic!("too short for VAD")).unwrap());
+    fn partial_frames_are_padded_for_inference_and_tail_speech_is_preserved() {
+        assert!(
+            !classify_channel(&[1.0; 100], |frame| {
+                assert_eq!(frame.len(), FRAME);
+                assert_eq!(&frame[..100], &[1.0; 100]);
+                assert!(frame[100..].iter().all(|sample| *sample == 0.0));
+                Ok(0.1)
+            })
+            .unwrap()
+        );
         for (probability, speech) in [(0.1999, false), (0.2, true), (0.3, true)] {
             assert_eq!(
                 classify_channel(&[0.0; 512], |_| Ok(probability)).unwrap(),
@@ -420,7 +435,7 @@ mod tests {
             },
             samples: pcm.samples.iter().flat_map(|s| [*s, -*s]).collect(),
         };
-        assert!(contains_speech(&stereo).unwrap());
+        assert!(contains_speech(&stereo, ShortInput::Classify).unwrap());
     }
 
     #[test]

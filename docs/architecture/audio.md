@@ -67,7 +67,8 @@ and flushing its tail. Input rates outside 8–192 kHz bypass VAD with a diagnos
 Any 512-sample frame scoring at least 0.2 accepts the entire chunk. A trailing frame
 is zero-padded only for inference. Realtime also pads inputs shorter than one frame
 for inference and requires a positive result before uploading any part of a segment.
-The following fallback rules apply to HTTP. Inputs shorter than one frame pass conservatively.
+HTTP accepts audible inputs shorter than 32 ms based on the source sample count per channel.
+This check precedes resampling so rounding cannot push a short tail into a full frame.
 Only a completely successful no-speech analysis suppresses an audible chunk. Model
 or resampling failures bypass VAD. Decode/non-finite-data and gain-encoding errors
 preserve original upload bytes. There is no first-launch model/runtime download.

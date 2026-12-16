@@ -198,7 +198,8 @@ clearing or cancelling the preview discards the recording. The worker answers co
 traffic while awaiting feedback and processes the next recording only after feedback or discard.
 The connection persists across successful recordings and topics. While waiting for speech
 in each segment, the socket retains its idle deadline. Local frames leave the 25-second Ping
-interval and the 10-second reply deadline running. An unresponsive socket is discarded while
+interval and separate 10-second write and reply deadlines running. After an interruption,
+the worker resumes flushing the queued Ping without sending a duplicate. An unresponsive socket is discarded while
 the worker keeps waiting for audio. A stale connection that fails during prefix setup before
 any audio upload reconnects once cleanly. Completed-response validation
 or JSON-parsing errors on one live segment delete that segment's items and allow subsequent

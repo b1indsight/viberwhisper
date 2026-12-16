@@ -49,10 +49,35 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy)]
 enum IdleDeadline {
     Ping(Instant),
+    Writing(IdlePing),
     Reply(Instant),
+}
+
+struct IdlePing {
+    deadline: Instant,
+    queued: bool,
+}
+
+impl IdlePing {
+    /// A microphone frame can interrupt either sink readiness or the flush.
+    /// Resume the same write with its original budget and only enqueue once.
+    async fn send<S>(&mut self, socket: &mut WebSocketStream<S>) -> Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        timeout_at(self.deadline, async {
+            if !self.queued {
+                socket.feed(Message::Ping(Vec::new().into())).await?;
+                self.queued = true;
+            }
+            socket.flush().await
+        })
+        .await
+        .context("Realtime idle ping send timeout")??;
+        Ok(())
+    }
 }
 
 pub(super) enum SegmentOutcome {
@@ -217,28 +242,29 @@ impl Connection {
 
     async fn idle_with(&mut self, ping_interval: Duration, pong_timeout: Duration) -> Result<()> {
         // A locally buffered VAD candidate interrupts this future on every frame.
-        // Keep both deadlines on the socket until network activity or an upload.
+        // Keep the active deadline on the socket until network activity or an upload.
         loop {
-            let deadline = *self
+            let deadline = self
                 .idle_deadline
                 .get_or_insert_with(|| IdleDeadline::Ping(Instant::now() + ping_interval));
             match deadline {
                 IdleDeadline::Ping(at) => {
-                    if let Ok(result) = timeout_at(at, self.read_idle_frame()).await {
+                    if let Ok(result) = timeout_at(*at, self.read_idle_frame()).await {
                         result?;
                         self.idle_deadline = None;
                         continue;
                     }
-                    timeout(
-                        pong_timeout,
-                        self.socket.send(Message::Ping(Vec::new().into())),
-                    )
-                    .await
-                    .context("Realtime idle ping send timeout")??;
+                    self.idle_deadline = Some(IdleDeadline::Writing(IdlePing {
+                        deadline: Instant::now() + pong_timeout,
+                        queued: false,
+                    }));
+                }
+                IdleDeadline::Writing(ping) => {
+                    ping.send(&mut self.socket).await?;
                     self.idle_deadline = Some(IdleDeadline::Reply(Instant::now() + pong_timeout));
                 }
                 IdleDeadline::Reply(at) => {
-                    timeout_at(at, self.read_idle_frame())
+                    timeout_at(*at, self.read_idle_frame())
                         .await
                         .context("Realtime idle pong timeout")??;
                     self.idle_deadline = None;

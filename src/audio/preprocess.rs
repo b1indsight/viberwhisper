@@ -13,20 +13,17 @@ pub(crate) fn contains_speech_for_dictation(chunk: &WavChunk) -> Result<bool> {
     if !contains_audible_window(chunk)? {
         return Ok(false);
     }
-    let mut pcm = DecodedWav::read(chunk)?;
-    // The shared short-input policy conservatively accepts less than one VAD
-    // frame. Realtime needs an actual prediction even for a stop-time click.
-    let minimum = vad::frame_samples(pcm.spec.sample_rate) * usize::from(pcm.spec.channels);
-    if pcm.samples.len() < minimum {
-        pcm.samples.resize(minimum, 0.0);
-        return vad::contains_speech(&pcm);
-    }
-    chunk.speech.map_or_else(|| vad::contains_speech(&pcm), Ok)
+    let pcm = DecodedWav::read(chunk)?;
+    chunk
+        .speech
+        .map_or_else(|| vad::contains_speech(&pcm, vad::ShortInput::Classify), Ok)
 }
 
 /// Returns `None` for silence/non-speech, otherwise one immutable payload for all retries.
 pub fn prepare_for_transcription(chunk: &WavChunk) -> Option<WavChunk> {
-    prepare_with_vad(chunk, vad::contains_speech)
+    prepare_with_vad(chunk, |pcm| {
+        vad::contains_speech(pcm, vad::ShortInput::Accept)
+    })
 }
 
 fn prepare_with_vad(
@@ -123,6 +120,18 @@ impl DecodedWav {
 mod tests {
     use super::*;
     use crate::audio::chunk::encode_i16_wav;
+
+    #[test]
+    fn short_tail_policy_uses_source_duration_before_resampling() {
+        // Releasing the key one sample before 32 ms at 48 kHz still produces
+        // 512 resampled samples. Only HTTP preserves that audible tail by default.
+        for samples in [1_535, 1_536] {
+            let tail = encode_i16_wav(&vec![1_000; samples], 48_000).unwrap();
+            assert!(contains_audible_window(&tail).unwrap());
+            assert_eq!(prepare_for_transcription(&tail).is_some(), samples < 1_536);
+            assert!(!contains_speech_for_dictation(&tail).unwrap());
+        }
+    }
 
     #[test]
     fn cached_segment_evidence_skips_inference_but_not_energy_validation() {
