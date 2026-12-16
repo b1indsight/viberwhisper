@@ -265,6 +265,42 @@ async fn failed_recording_reconnects_with_a_complete_prefix_and_fresh_audio() {
 }
 
 #[tokio::test]
+async fn leading_silence_does_not_postpone_ping_or_pong_timeout() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // A user may pause before speaking on a reused socket. Leave the server
+    // unread so the client must retire it despite a silent frame every 200 ms.
+    let (listener, settings) = listen().await;
+    let (client, mut server) = tokio::join!(
+        Connection::connect(&settings, None),
+        accept_session(&listener)
+    );
+    let mut connection = Some(client.unwrap());
+    let (tx, mut frames) = async_mpsc::channel(1);
+    let quiet = crate::audio::chunk::encode_i16_wav(&[0; 3200], 16_000).unwrap();
+    let speech = speech_frame();
+    tokio::time::pause();
+    {
+        let waiting = first_audible_frame(&mut connection, &mut frames);
+        tokio::pin!(waiting);
+        for _ in 0..200 {
+            tx.try_send(quiet.clone()).unwrap();
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        tx.try_send(speech.clone()).unwrap();
+        assert_eq!(waiting.await.unwrap().bytes(), speech.bytes());
+    }
+    assert!(
+        connection.is_none(),
+        "unanswered Ping should retire the socket"
+    );
+    tokio::time::resume();
+    assert!(matches!(server.next().await, Some(Ok(Message::Ping(_)))));
+}
+
+#[tokio::test]
 async fn quick_silent_recordings_do_not_require_a_realtime_service() {
     // Connecting on key-down could turn a silent tap into a network failure
     // even when the user released the key before the first microphone callback.

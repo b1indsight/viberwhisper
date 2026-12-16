@@ -84,6 +84,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 
 [dev-dependencies]
 sha2 = "0.10"
+tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]
 rdev = { path = "vendor/rdev" }

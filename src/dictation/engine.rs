@@ -224,6 +224,24 @@ async fn while_idle<T>(connection: &mut Option<Connection>, wait: impl Future<Ou
     wait.await
 }
 
+/// Wait for the first frame that may contain speech, or EOF on a silent stop.
+async fn first_audible_frame(
+    connection: &mut Option<Connection>,
+    frames: &mut async_mpsc::Receiver<WavChunk>,
+) -> Option<WavChunk> {
+    // Keep one idle wait across all leading frames so local silence cannot
+    // reset either the Ping interval or the deadline for its reply.
+    while_idle(connection, async {
+        while let Some(frame) = frames.recv().await {
+            if !matches!(contains_audible_window(&frame), Ok(false)) {
+                return Some(frame);
+            }
+        }
+        None
+    })
+    .await
+}
+
 async fn worker(
     settings: DictationConfig,
     key: Option<SecretValue>,
@@ -256,7 +274,9 @@ async fn worker(
             _ = job.cancelled.cancelled() => Err(anyhow::anyhow!("dictation cancelled")),
             result = async {
                 loop {
-                    let frame = if let Some(socket) = connection.as_mut()
+                    let frame = if recording.resampler.is_none() {
+                        first_audible_frame(&mut connection, &mut job.frames).await
+                    } else if let Some(socket) = connection.as_mut()
                         && !recording.segment.is_empty()
                     {
                         tokio::select! {
@@ -270,12 +290,6 @@ async fn worker(
                         while_idle(&mut connection, job.frames.recv()).await
                     };
                     let Some(frame) = frame else { break };
-                    // Keep pauses once resampling starts. Only skip proven leading silence.
-                    if recording.resampler.is_none()
-                        && matches!(contains_audible_window(&frame), Ok(false))
-                    {
-                        continue;
-                    }
                     recording.push(&mut connection, &mut working_memory, &frame).await?;
                 }
                 recording.finish(&mut connection, &mut working_memory).await
