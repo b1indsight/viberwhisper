@@ -61,11 +61,9 @@ one sidecar containing raw merged STT output and sanitized endpoint/model/langua
 prompt metadata. A valid WAV is retained even when STT is partial or failed. Only `sample correct`
 can replace the pending reference with validated human text and proper-noun annotations.
 
-Capture and evaluation use the shared pre-upload silent-chunk gate. A silent capture is still
-archived, but its empty STT result keeps the existing failed/pending diagnostic state rather than
-persisting provider hallucination text. Because ready samples require a non-empty human reference,
-silence can exercise the capture path manually but does not enter WER, proper-noun, or semantic
-scoring.
+Capture and evaluation require [local speech detection](audio.md#speech-detection-and-upload-loudness)
+before audio upload. A silent capture is still archived. Its empty STT result leaves the sample
+in the failed or pending state. Only ready samples with a human reference enter scoring.
 
 Persistence is intentionally direct rather than atomic. A process interruption can leave a
 truncated WAV/JSON or an unreferenced file; `dataset validate` reports it and performs no repair.
@@ -114,11 +112,13 @@ legacy reports without a short branch retain the single-prompt digest. Selection
 production segment's source duration, including pauses and excluding protocol padding.
 Explicit Realtime scenarios record and validate the same short-branch metadata without changing
 their separate frozen-clock, memory or segmentation contract.
-For each WAV, decoded PCM enters one production `ActiveRecording` at 1x audio time, using its
-buffer, ready-chunk and stop-tail logic. HTTP uses desktop pause segmentation; Realtime uses its
-existing streaming frames. Saved capture gain is not applied again. Input and queue failures take
-the existing incomplete-result path. Partial final text remains scoreable, but the run is marked
-`incomplete`, returns nonzero, and cannot be reviewed or used as a comparison baseline.
+
+Ordinary runs replay each WAV through one production `ActiveRecording` at 1x audio time.
+Both modes use [desktop pause boundaries](audio.md#desktop-pause-boundaries). HTTP cuts
+in the recorder and Realtime cuts in the worker that consumes the recorder's packets.
+Saved capture gain is not applied again. On input or queue failure, partial final text
+remains scoreable. The run is marked `incomplete`, returns nonzero, and cannot be
+reviewed or used as a comparison baseline.
 
 Ordinary runs preserve configured vocabulary and initialize a temporary memory file through
 production Memory load/prune/recovery, retaining hidden contexts and learned corrections. The source
@@ -204,13 +204,13 @@ by `comparison.realtime_inputs_changed` and per-case `realtime_seed_changes` wit
 Ordinary and scenario reports cannot compare directly. String topics no longer distinguish creating
 a topic from reusing a known label.
 
-Realtime policy `realtime-context-memory-v5` requires cases schema 2, topic strings and proper-noun
+Realtime policy `realtime-context-memory-v6` requires cases schema 2, topic strings and proper-noun
 occurrence strings, with the production NFKC/lowercase, full-name, count and overlap checks. It retains
 the stable-prefix / dynamic / audio input layout and requires its input evidence in every segment
 trace. Readers preflight versions before deserializing nested assertions, so old Realtime cases and
 policy-v1/v2/v3/v4 reports fail with migration/rerun guidance instead of being rescored under the new
 rules. Cross-policy comparisons are rejected before networking; migrate the cases and rerun the
-baseline to compare with policy v5. All new Realtime evaluations,
+baseline to compare with policy v6. Policy v5 reports remain readable. All new Realtime evaluations,
 including ordinary runs without scenarios, record `stt.input_layout=stable-prefix-dynamic-audio-v3`.
 This identity covers history's quoted-record representation and reference-ending boundary as well
 as input order and omission of runtime history below one second. Segment traces include the
@@ -240,14 +240,19 @@ The scoring policy is versioned as `stt-prompt-scoring-v2`:
 
 ## Two-Phase JSON Report
 
-A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-recognition-reference-text-v1`
-for Realtime's natural-language references, or `desktop-recognition-short-audio-v1` for HTTP,
+A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-realtime-speech-gate-v3`
+for Realtime or `desktop-http-speech-gate-v3` for HTTP,
 credential-free saved-settings and normalized-initial-memory hashes, and the existing scoring fields.
 Only the candidate audio-prompt fields are excluded from the saved-settings hash. This conservatively
 requires other saved settings to match, including settings unused by a selected backend. It adds
 no worker clocks, acknowledgment protocol, stage traces or Memory replay. Historical schema-1/2
 reports remain readable, including `desktop-recognition-v1`; they cannot serve as a baseline for
 the new threshold/gate policy. Schema-3 reports from the withdrawn broader implementation require a rerun.
+Both v3 policies enforce the two-second minimum for pause cuts and require local speech
+detection before upload. Reports using `desktop-realtime-min-segment-v2`,
+`desktop-http-min-segment-v2`, `desktop-recognition-reference-text-v1` or
+`desktop-recognition-short-audio-v1` remain readable. Rerun the baseline under the
+current policy before comparing scores.
 The new policy cannot compare with STT-only or explicit diagnostic execution, or with different
 settings/initial memory. These checks run before recognition requests; rerun a compatible baseline.
 

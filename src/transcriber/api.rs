@@ -91,6 +91,14 @@ impl TranscriberConfig {
     }
 }
 
+fn request_error(error: reqwest::Error) -> TranscribeError {
+    if error.is_timeout() {
+        TranscribeError::Timeout
+    } else {
+        TranscribeError::Network(error.without_url().to_string())
+    }
+}
+
 /// Generic HTTP-based transcriber compatible with OpenAI-style multipart audio endpoints.
 ///
 /// Initialized from config via `api_key`, `transcription_api_url`, and `model`.
@@ -181,14 +189,10 @@ impl ApiTranscriber {
         if let ApiAuth::Bearer(secret) = &self.auth {
             request = request.bearer_auth(secret.expose());
         }
-        let response = request
-            .send()
-            .map_err(|e| TranscribeError::Network(e.without_url().to_string()))?;
+        let response = request.send().map_err(request_error)?;
 
         let status = response.status();
-        let body = response
-            .text()
-            .map_err(|e| TranscribeError::Network(e.without_url().to_string()))?;
+        let body = response.text().map_err(request_error)?;
 
         #[cfg(feature = "diagnostic-logs")]
         logging::model_event(
@@ -208,11 +212,11 @@ impl ApiTranscriber {
         }
 
         let json: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| TranscribeError::Network(format!("invalid JSON response: {e}")))?;
+            .map_err(|e| TranscribeError::InvalidResponse(format!("invalid JSON response: {e}")))?;
         let text = json["text"]
             .as_str()
             .ok_or_else(|| {
-                TranscribeError::Network("text field not found in response".to_string())
+                TranscribeError::InvalidResponse("text field not found in response".to_string())
             })?
             .trim()
             .to_string();
@@ -285,7 +289,9 @@ impl Transcriber for ApiTranscriber {
     #[instrument(name = "api_stt", skip(self, chunk), fields(bytes = chunk.len()))]
     fn transcribe(&self, chunk: &WavChunk) -> Result<String, TranscribeError> {
         info!("Starting transcription");
-        let Some(prepared) = prepare_for_transcription(chunk) else {
+        let Some(prepared) = prepare_for_transcription(chunk)
+            .map_err(|error| TranscribeError::Internal(error.to_string()))?
+        else {
             return Ok(String::new());
         };
         let text = self.upload_chunk_with_retry(&prepared)?;
@@ -405,17 +411,31 @@ mod tests {
     }
 
     #[test]
-    fn silence_and_audible_non_speech_do_not_send_http_requests() {
+    fn only_confirmed_speech_can_start_an_http_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let transcriber = transcriber_for_port(listener.local_addr().unwrap().port());
-        // Audible DC passed the old energy-only gate despite containing no speech.
-        for (level, samples) in [(0, 3_200), (200, 16_000)] {
-            let chunk = encode_i16_wav(&vec![level; samples], 16_000).unwrap();
+        // A key-up click used to bypass VAD below 32 ms. At 48 kHz even
+        // 1,535 samples round up to a full frame during resampling.
+        for (level, samples) in [
+            (0, 480),
+            (1_000, 480),
+            (1_000, 1_535),
+            (1_000, 1_536),
+            (200, 48_000),
+        ] {
+            let chunk = encode_i16_wav(&vec![level; samples], 48_000).unwrap();
             assert_eq!(transcriber.transcribe(&chunk).unwrap(), "");
-            assert!(matches!(listener.accept(), Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock));
         }
+        // Decode and inference errors must surface locally, unlike silence.
+        for chunk in [test_chunk(), encode_i16_wav(&[1_000; 80], 4_000).unwrap()] {
+            assert!(matches!(
+                transcriber.transcribe(&chunk),
+                Err(TranscribeError::Internal(_))
+            ));
+        }
+        assert!(matches!(listener.accept(), Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]
@@ -424,7 +444,9 @@ mod tests {
         let (log, dispatch) = logging::test_support::capture();
         #[cfg(feature = "diagnostic-logs")]
         let _guard = tracing::dispatcher::set_default(&dispatch);
-        let prepared = prepare_for_transcription(&audible_chunk()).unwrap();
+        let prepared = prepare_for_transcription(&audible_chunk())
+            .unwrap()
+            .unwrap();
         let (port, requests) =
             spawn_request_sequence(&["503 Service Unavailable", "200 OK"], r#"{"text":"ok"}"#);
         let transcriber = transcriber_for_port(port);
@@ -451,13 +473,15 @@ mod tests {
         let samples: Vec<_> = reader.samples::<i16>().map(|s| s.unwrap() / 4).collect();
         let quiet = encode_i16_wav(&samples, 16_000).unwrap();
         let source = quiet.shared_bytes();
-        let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":"ok"}"#);
+        let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":" ok "}"#);
         assert_eq!(transcriber_for_port(port).transcribe(&quiet).unwrap(), "ok");
         let request = request.recv_timeout(Duration::from_secs(2)).unwrap();
         let start = request.windows(4).position(|b| b == b"RIFF").unwrap();
-        let size =
-            u32::from_le_bytes(request[start + 4..start + 8].try_into().unwrap()) as usize + 8;
-        let mut reader = hound::WavReader::new(Cursor::new(&request[start..start + size])).unwrap();
+        assert!(String::from_utf8_lossy(&request[..start]).contains("filename=\"audio.wav\""));
+        let prepared = prepare_for_transcription(&quiet).unwrap().unwrap();
+        let wav = &request[start..start + prepared.len()];
+        assert_eq!(wav, prepared.bytes());
+        let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
         let uploaded: Vec<_> = reader.samples::<i16>().map(Result::unwrap).collect();
         assert_eq!(uploaded.len(), samples.len());
         let power = |samples: &[i16]| samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
@@ -546,24 +570,6 @@ mod tests {
                 None => assert!(!headers.contains("authorization:")),
             }
         }
-    }
-
-    #[test]
-    fn multipart_upload_contains_the_shared_chunk_bytes() {
-        let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":" hello "}"#);
-        let transcriber = transcriber_for_port(port);
-        // Invalid WAV metadata must preserve the original upload, not discard speech.
-        let chunk = test_chunk();
-
-        assert_eq!(transcriber.transcribe(&chunk).unwrap(), "hello");
-        let request = request.recv().unwrap();
-        let request_text = String::from_utf8_lossy(&request);
-        assert!(request_text.contains("filename=\"audio.wav\""));
-        assert!(
-            request
-                .windows(chunk.bytes().len())
-                .any(|window| window == chunk.bytes())
-        );
     }
 
     #[test]

@@ -4,9 +4,10 @@ use super::{
     orchestrator::{OrchestratorConfig, SessionError, SessionOrchestrator},
 };
 use crate::{
+    audio::recorder::InputFault,
     dictation::{Confirmation, Transcript, config::DictationConfig},
     postprocess::PostProcessor,
-    transcriber::{ApiTranscriber, TranscriberConfig},
+    transcriber::{ApiTranscriber, TranscribeError, TranscriberConfig},
 };
 use anyhow::Result;
 use std::path::PathBuf;
@@ -98,6 +99,37 @@ impl From<(String, Option<String>)> for FinalizedTranscription {
     }
 }
 
+/// Map only trusted categories to UI text. Provider bodies can contain audio,
+/// transcript fragments, endpoint credentials or other sensitive details.
+fn recognition_warning(error: &TranscribeError) -> &'static str {
+    match error {
+        TranscribeError::Api {
+            status: 401 | 403, ..
+        } => "服务认证失败，请检查 API 密钥和访问权限。",
+        TranscribeError::Api { status: 429, .. } => "识别服务请求受限，请稍后重试。",
+        TranscribeError::Api {
+            status: 500..=599, ..
+        } => "识别服务暂时不可用。",
+        TranscribeError::Api { .. } | TranscribeError::Service(_) => {
+            "识别服务拒绝了请求，请检查服务配置。"
+        }
+        TranscribeError::Network(_) => "无法连接识别服务，请检查网络和服务地址。",
+        TranscribeError::InvalidResponse(_) => "识别服务返回了无法解析的结果。",
+        TranscribeError::Backlog => "待识别的音频积压过多。",
+        TranscribeError::Internal(_) => "本地音频处理失败。",
+        TranscribeError::Timeout => "识别等待超时。",
+    }
+}
+
+fn interrupted(text: String, reason: &str) -> (String, Option<String>) {
+    let action = if text.trim().is_empty() {
+        "\n按 Esc 关闭或重新开始录音。"
+    } else {
+        "结果可能不完整，请核对后输入。"
+    };
+    (text, Some(format!("{reason}{action}")))
+}
+
 /// Shared desktop finalization, retaining warnings when no text can be delivered.
 pub fn finish_transcription(
     result: Result<Transcript, SessionError>,
@@ -109,12 +141,12 @@ pub fn finish_transcription(
     };
     let prepared = match result {
         Ok(stt_text) => {
-            if stt_text.is_empty() {
+            if stt_text.trim().is_empty() {
                 info!("Transcription returned empty text");
                 return None;
             }
             let text = match post_processor.process_for_delivery(&stt_text) {
-                Ok(processed) if !processed.text.is_empty() => {
+                Ok(processed) if !processed.text.trim().is_empty() => {
                     confirmation = processed.confirmation.or(confirmation);
                     processed.text
                 }
@@ -129,9 +161,9 @@ pub fn finish_transcription(
             };
             Some((text, None))
         }
-        Err(SessionError::NoChunks) => {
-            warn!("No audio chunks to transcribe");
-            None
+        Err(SessionError::NoChunks | SessionError::Cancelled) => None,
+        Err(SessionError::RecognitionFailure(error)) => {
+            Some(interrupted(String::new(), recognition_warning(&error)))
         }
         Err(SessionError::Routing(error)) => {
             error!(error = %error, "Session routing failed while finalizing");
@@ -142,12 +174,12 @@ pub fn finish_transcription(
             partial_text,
         }) => {
             error!(%error, "Recording input is incomplete");
-            let warning = if partial_text.trim().is_empty() {
-                "录音不完整，没有可输入的文字。\n按 Esc 关闭后重试。"
-            } else {
-                "录音不完整，请核对结果后输入。"
+            let reason = match error {
+                InputFault::Stream => "麦克风输入中断，请检查设备连接。",
+                InputFault::Overflow => "音频积压过多，录音已停止。",
+                InputFault::Processing(_) => "录音数据处理失败。",
             };
-            Some((partial_text, Some(warning.into())))
+            Some(interrupted(partial_text, reason))
         }
         Err(SessionError::PartialFailure {
             errors,
@@ -157,24 +189,20 @@ pub fn finish_transcription(
                 failed_chunks = errors.len(),
                 "Partial transcription failure"
             );
-            let warning = if partial_text.trim().is_empty() {
-                "识别失败，没有可输入的文字。\n按 Esc 关闭后重试。"
-            } else {
-                "部分识别失败，请核对结果后输入。"
-            };
-            Some((partial_text, Some(warning.into())))
+            let reason = errors
+                .first()
+                .map_or("识别失败。", |(_, error)| recognition_warning(error));
+            Some(interrupted(partial_text, reason))
         }
         Err(SessionError::ConvergenceTimeout {
             pending_count,
             partial_text,
         }) => {
             warn!(pending_count, "Convergence timeout");
-            let warning = if partial_text.trim().is_empty() {
-                "识别等待超时，没有可输入的文字。\n按 Esc 关闭后重试。"
-            } else {
-                "识别等待超时，结果可能不完整，请核对后输入。"
-            };
-            Some((partial_text, Some(warning.into())))
+            Some(interrupted(
+                partial_text,
+                recognition_warning(&TranscribeError::Timeout),
+            ))
         }
     };
     prepared

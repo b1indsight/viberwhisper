@@ -157,10 +157,7 @@ async fn recording_answers_heartbeat_and_reports_server_error_before_stop() {
         SessionOrchestrator::new_realtime(settings, None, Some(path.clone()), None).unwrap();
     let id = SessionId(42);
     engine.start_session(id).unwrap();
-    engine.on_chunk_ready(
-        id,
-        crate::audio::chunk::encode_i16_wav(&[1000; 16_000], 16_000).unwrap(),
-    );
+    engine.on_chunk_ready(id, speech_frame());
     timeout(Duration::from_secs(3), answered)
         .await
         .unwrap()
@@ -342,25 +339,57 @@ async fn recordings_reuse_connection_over_sixty_seconds_and_preserve_repetitions
 }
 
 #[tokio::test]
-async fn idle_retires_unresponsive_connection_when_pong_times_out() {
+async fn local_vad_frames_do_not_restart_idle_deadlines() {
+    // While the next segment is unvoiced the worker wakes every 200 ms
+    // for PCM, dropping the idle future before either deadline can elapse.
     let (listener, settings) = listen().await;
-    let (done, wait) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        let _socket = accept_session(&listener).await;
-        // Leave the socket open without reading or answering Ping frames.
-        let _ = wait.await;
-    });
-    let mut connection = Connection::connect(&settings, None).await.unwrap();
-    let error = connection
-        .idle_with(Duration::from_millis(20), Duration::from_millis(50))
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("pong timeout"),
-        "expected idle pong timeout, got: {error:#}"
+    let (client, _server) = tokio::join!(
+        Connection::connect(&settings, None),
+        accept_session(&listener)
     );
-    let _ = done.send(());
-    server.await.unwrap();
+    let mut connection = client.unwrap();
+    tokio::time::pause();
+    for _ in 0..200 {
+        let mut idle = std::pin::pin!(connection.idle());
+        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut idle) {
+            assert!(result.unwrap_err().to_string().contains("pong timeout"));
+            return;
+        }
+        tokio::time::advance(Duration::from_millis(200)).await;
+    }
+    panic!("local frames kept an unresponsive connection alive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_ping_flush_queues_once_and_keeps_its_write_deadline() {
+    use tokio::io::AsyncReadExt;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    // A one-byte pipe stalls mid-Ping. Simulate a microphone packet winning
+    // the select every 200 ms while the peer is unable to receive more data.
+    let (stream, mut peer) = tokio::io::duplex(1);
+    let mut socket = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+    let mut ping = IdlePing {
+        deadline: Instant::now() + Duration::from_secs(10),
+        queued: false,
+    };
+    for _ in 0..50 {
+        let mut send = std::pin::pin!(ping.send(&mut socket));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        tokio::time::advance(Duration::from_millis(200)).await;
+    }
+    let error = ping.send(&mut socket).await.unwrap_err();
+    assert!(error.to_string().contains("ping send timeout"));
+    assert_eq!(Instant::now(), ping.deadline);
+
+    // Drain the stalled socket to count actual writes, including duplicates.
+    let mut wire = Vec::new();
+    let (_, read) = tokio::join!(
+        async move { socket.flush().await.unwrap() },
+        peer.read_to_end(&mut wire)
+    );
+    assert_eq!(read.unwrap(), 6); // Empty client Ping with a four-byte mask.
+    assert_eq!(&wire[..2], &[0x89, 0x80]);
 }
 
 #[tokio::test]

@@ -190,7 +190,7 @@ impl RealtimeEvaluator {
                         .await?,
                 );
             }
-            let connection = self.connection.as_mut().unwrap();
+            let connection = &mut self.connection;
             for frame in reader {
                 recording.push(connection, &mut memory, &frame?).await?;
             }

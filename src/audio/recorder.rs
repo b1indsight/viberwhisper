@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::WavSpec;
@@ -114,6 +114,7 @@ enum ChunkMode {
 
 struct ActiveRecording {
     session_id: SessionId,
+    started_at: Instant,
     shared: Arc<RecordingBuffer>,
     stream: Option<cpal::Stream>,
     /// Number of samples already emitted as chunks during the current recording.
@@ -138,6 +139,7 @@ struct RecordingBuffer {
     ready_chunk_count: AtomicUsize,
     capacity: Option<usize>,
     overflowed: AtomicBool,
+    stream_failed: AtomicBool,
 }
 
 fn select_named_device<D>(
@@ -209,6 +211,7 @@ impl RecordingBuffer {
             ready_chunk_count: AtomicUsize::new(0),
             capacity: None,
             overflowed: AtomicBool::new(false),
+            stream_failed: AtomicBool::new(false),
         })
     }
 
@@ -310,10 +313,11 @@ impl AudioRecorder {
         self.chunk_mode = ChunkMode::Pauses;
     }
 
-    pub(crate) fn streaming_overflowed(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|a| a.shared.overflowed.load(Ordering::Acquire))
+    pub(crate) fn input_interrupted(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| {
+            a.shared.overflowed.load(Ordering::Acquire)
+                || a.shared.stream_failed.load(Ordering::Acquire)
+        })
     }
 
     /// Starts a session, preserving any recording that is already active.
@@ -350,8 +354,14 @@ impl AudioRecorder {
 
         let mut active = ActiveRecording::new(session_id, sample_rate, self.chunk_mode)?;
 
+        let shared = active.shared.clone();
+        let notify = self.chunk_notifier.clone();
         let report_stream_error = move |err: cpal::StreamError| {
             error!(session_id = session_id.0, error = %err, "Stream error");
+            // A failed stream may never deliver another audio callback.
+            if !shared.stream_failed.swap(true, Ordering::AcqRel) {
+                notify(session_id);
+            }
         };
         let stream = match sample_format {
             cpal::SampleFormat::I16 => {
@@ -393,6 +403,7 @@ impl AudioRecorder {
             return Err(error.into());
         }
         active.stream = Some(stream);
+        active.started_at = Instant::now();
         info!("Recording started");
         Ok(active)
     }
@@ -422,10 +433,22 @@ impl AudioRecorder {
             };
         }
 
-        let (chunks, warning) = match active.stop() {
+        let shared = active.shared.clone();
+        let elapsed = active.started_at.elapsed();
+        let (chunks, mut warning) = match active.stop() {
             Ok(chunks) => (chunks, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
+            Err(RecorderError::NoAudioData) if self.chunk_mode != ChunkMode::Fixed => {
+                debug!(?elapsed, "Recording stopped without any microphone samples");
+                (Vec::new(), None)
+            }
+            Err(RecorderError::StreamingOverflow) => (Vec::new(), Some(InputFault::Overflow)),
+            Err(error) => (Vec::new(), Some(InputFault::Processing(error.to_string()))),
         };
+        // Inspect after teardown so a late fault wins over an empty stop, while
+        // keeping all encodable audio from before a device disconnect.
+        if shared.stream_failed.load(Ordering::Acquire) {
+            warning = Some(InputFault::Stream);
+        }
         RecorderStopOutcome::Stopped {
             session_id,
             chunks,
@@ -483,6 +506,7 @@ impl ActiveRecording {
         };
         Ok(Self {
             session_id,
+            started_at: Instant::now(),
             shared: Arc::new(buffer),
             stream: None,
             flushed_samples: 0,
@@ -672,12 +696,30 @@ pub enum RecorderStartOutcome {
     },
 }
 
+/// A confirmed capture fault. Ordinary empty input is not a desktop fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputFault {
+    Stream,
+    Overflow,
+    Processing(String),
+}
+
+impl fmt::Display for InputFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stream => f.write_str("Microphone input stream failed"),
+            Self::Overflow => RecorderError::StreamingOverflow.fmt(f),
+            Self::Processing(error) => f.write_str(error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecorderStopOutcome {
     Stopped {
         session_id: SessionId,
         chunks: Vec<WavChunk>,
-        warning: Option<String>,
+        warning: Option<InputFault>,
     },
     StillRecording {
         session_id: SessionId,
@@ -954,7 +996,7 @@ mod tests {
         assert!(!shared.push_mono(&[0; 3199]));
         assert!(shared.push_mono(&[0]));
         assert!(shared.push_mono(&vec![0; 60 * 16_000]));
-        assert!(recorder.streaming_overflowed());
+        assert!(recorder.input_interrupted());
         // A native stop event can arrive before the queued AudioChunkAvailable event.
         let RecorderStopOutcome::Stopped {
             chunks, warning, ..
@@ -963,7 +1005,7 @@ mod tests {
             panic!("not stopped")
         };
         assert!(chunks.is_empty());
-        assert!(warning.unwrap().contains("capacity"));
+        assert_eq!(warning, Some(InputFault::Overflow));
     }
 
     #[test]
@@ -1108,6 +1150,42 @@ mod tests {
                 );
             }
             _ => panic!("expected remaining audio to be chunked"),
+        }
+    }
+
+    #[test]
+    fn empty_desktop_stop_is_quiet_unless_the_stream_failed() {
+        // A quick hotkey tap can end before the microphone supplies any samples.
+        // A recorder warning here would open a failure preview for an empty tap.
+        for mode in [ChunkMode::Frames, ChunkMode::Pauses] {
+            let mut recorder = recorder_for_buffer(Vec::new(), 3200);
+            recorder.chunk_mode = mode;
+            for elapsed in [Duration::ZERO, Duration::from_secs(60)] {
+                let mut empty = ActiveRecording::new(SessionId(1), 16_000, mode).unwrap();
+                empty.started_at -= elapsed;
+                recorder.active = Some(empty);
+                assert!(matches!(
+                    recorder.stop_recording(SessionId(1)),
+                    RecorderStopOutcome::Stopped { chunks, warning: None, .. } if chunks.is_empty()
+                ));
+                assert!(!recorder.is_recording());
+            }
+            // CPAL can report failure before its first sample or after a short word.
+            for samples in [vec![], vec![5000; 160]] {
+                let failed = ActiveRecording::new(SessionId(3), 16_000, mode).unwrap();
+                failed.shared.push_mono(&samples);
+                failed.shared.stream_failed.store(true, Ordering::Release);
+                recorder.active = Some(failed);
+                assert!(recorder.input_interrupted());
+                let RecorderStopOutcome::Stopped {
+                    chunks, warning, ..
+                } = recorder.stop_recording(SessionId(3))
+                else {
+                    panic!("not stopped")
+                };
+                assert_eq!(warning, Some(InputFault::Stream));
+                assert_eq!(decode_chunks(chunks), samples);
+            }
         }
     }
 

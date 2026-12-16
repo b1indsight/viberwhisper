@@ -3,7 +3,7 @@
 //! `SessionOrchestrator` owns recording-session chunk tracking, background transcription,
 //! convergence wait, and result merging.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::config::SecretValue;
-use crate::audio::WavChunk;
+use crate::audio::{WavChunk, recorder::InputFault};
 use crate::dictation::{
     DictationWorker, Progress, RealtimeSession, Transcript, config::DictationConfig,
 };
@@ -98,6 +98,10 @@ pub enum SessionError {
     Routing(SessionRoutingError),
     /// No chunks were recorded (recording was too short to produce any chunk).
     NoChunks,
+    /// The user dismissed the recording or its preview.
+    Cancelled,
+    /// Recognition stopped before any usable text was available.
+    RecognitionFailure(TranscribeError),
     /// Some chunks failed but others succeeded; `partial_text` contains
     /// the merged result of the successful chunks.
     PartialFailure {
@@ -106,7 +110,7 @@ pub enum SessionError {
     },
     /// Recorder input failed; completed text carries an incomplete-recording warning.
     InputFailure {
-        error: String,
+        error: InputFault,
         partial_text: String,
     },
     /// `wait_for_convergence` timed out; `partial_text` contains the merged
@@ -121,6 +125,8 @@ impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SessionError::Routing(error) => write!(f, "{error}"),
+            SessionError::Cancelled => write!(f, "Recording cancelled"),
+            SessionError::RecognitionFailure(error) => write!(f, "Recognition failed: {error}"),
             SessionError::NoChunks => write!(f, "No audio chunks recorded"),
             SessionError::InputFailure {
                 error,
@@ -197,6 +203,7 @@ enum SessionBackend {
 struct ActiveSessionInner {
     session_id: SessionId,
     transcription: TranscriptionSession,
+    input_failure: Option<InputFault>,
 }
 
 /// One recording's transcription, consumed by finish or abort.
@@ -215,15 +222,15 @@ impl TranscriptionSession {
 
     fn recording_error(&self) -> Option<String> {
         match self {
-            Self::Http(session) => session.recording_error(),
+            Self::Http(_) => None,
             Self::Realtime(session) => session.recording_error(),
         }
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn fail(&self, error: &str) {
-        match self {
-            Self::Http(session) => session.fail(error),
-            Self::Realtime(session) => session.fail(error),
+        if let Self::Realtime(session) = self {
+            session.fail(TranscribeError::Internal(error.into()));
         }
     }
 
@@ -311,6 +318,7 @@ impl SessionOrchestrator {
         *inner = Some(ActiveSessionInner {
             session_id,
             transcription,
+            input_failure: None,
         });
         info!(session_id = session_id.0, "Session started");
         Ok(())
@@ -332,7 +340,7 @@ impl SessionOrchestrator {
     fn take_session(
         &self,
         session_id: SessionId,
-    ) -> Result<TranscriptionSession, SessionRoutingError> {
+    ) -> Result<ActiveSessionInner, SessionRoutingError> {
         let mut inner = self.inner.lock().unwrap();
         let active = inner.as_ref().ok_or(SessionRoutingError::NoActiveSession {
             requested: session_id,
@@ -343,7 +351,7 @@ impl SessionOrchestrator {
                 active: active.session_id,
             });
         }
-        Ok(inner.take().unwrap().transcription)
+        Ok(inner.take().unwrap())
     }
 
     /// Close input and collect the session's completed or partial result.
@@ -355,29 +363,58 @@ impl SessionOrchestrator {
 
     /// Desktop finalization retains the optional, single-use confirmation capability.
     pub fn finish_for_delivery(&self, session_id: SessionId) -> Result<Transcript, SessionError> {
-        self.take_session(session_id)
-            .map_err(SessionError::Routing)?
-            .finish()
+        let session = self
+            .take_session(session_id)
+            .map_err(SessionError::Routing)?;
+        let result = session.transcription.finish();
+        let Some(error) = session.input_failure else {
+            return result;
+        };
+        // Keep usable text from both backends, but never learn from interrupted input.
+        let partial_text = match result {
+            Ok(transcript) => transcript.text,
+            Err(SessionError::NoChunks | SessionError::RecognitionFailure(_)) => String::new(),
+            Err(SessionError::PartialFailure { partial_text, .. }) => partial_text,
+            other => return other,
+        };
+        Err(SessionError::InputFailure {
+            error,
+            partial_text,
+        })
     }
 
     pub fn abort_session(&self, session_id: SessionId) -> Result<(), SessionRoutingError> {
-        self.take_session(session_id)?.abort();
+        self.take_session(session_id)?.transcription.abort();
         info!(session_id = session_id.0, "Session aborted");
         Ok(())
     }
 
     pub fn recording_error(&self, session_id: SessionId) -> Option<String> {
         let inner = self.inner.lock().unwrap();
-        inner
+        let active = inner.as_ref().filter(|s| s.session_id == session_id)?;
+        active
+            .input_failure
             .as_ref()
-            .filter(|s| s.session_id == session_id)?
-            .transcription
-            .recording_error()
+            .map(ToString::to_string)
+            .or_else(|| active.transcription.recording_error())
     }
 
+    /// Preserve completed and queued audio when a microphone stops unexpectedly.
+    pub(crate) fn mark_input_incomplete(&self, session_id: SessionId, error: InputFault) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(active) = inner.as_mut().filter(|s| s.session_id == session_id) {
+            active.input_failure.get_or_insert(error);
+        }
+    }
+
+    /// A failed replay must also interrupt pending network work.
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn fail_session(&self, session_id: SessionId, error: &str) {
-        let inner = self.inner.lock().unwrap();
-        if let Some(active) = inner.as_ref().filter(|s| s.session_id == session_id) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(active) = inner.as_mut().filter(|s| s.session_id == session_id) {
+            active
+                .input_failure
+                .get_or_insert_with(|| InputFault::Processing(error.to_owned()));
             active.transcription.fail(error);
         }
     }
@@ -408,7 +445,6 @@ struct HttpSession {
     worker: thread::JoinHandle<()>,
     cancelled: CancellationToken,
     config: OrchestratorConfig,
-    input_failure: OnceCell<String>,
 }
 
 impl HttpSession {
@@ -433,7 +469,6 @@ impl HttpSession {
             worker,
             cancelled,
             config,
-            input_failure: OnceCell::new(),
         }
     }
 
@@ -442,17 +477,19 @@ impl HttpSession {
         let index = chunk_states.len();
 
         let state = if let Err(e) = self.chunk_tx.try_send(WorkerMsg { index, chunk }) {
-            let message = match e {
-                mpsc::TrySendError::Full(_) => "worker queue full",
-                mpsc::TrySendError::Disconnected(_) => "worker channel closed",
+            let failure = match e {
+                mpsc::TrySendError::Full(_) => TranscribeError::Backlog,
+                mpsc::TrySendError::Disconnected(_) => {
+                    TranscribeError::Internal("worker channel closed".into())
+                }
             };
             error!(
                 session_id = self.session_id.0,
                 index,
-                error = message,
+                error = %failure,
                 "Failed to enqueue chunk; marking as failed"
             );
-            ChunkState::Failed(TranscribeError::Network(message.to_string()))
+            ChunkState::Failed(failure)
         } else {
             info!(index = index, "Chunk enqueued for background transcription");
             ChunkState::Flushed
@@ -462,14 +499,6 @@ impl HttpSession {
         while let Ok(event) = self.result_rx.try_recv() {
             apply_worker_event(&mut chunk_states, event);
         }
-    }
-
-    fn recording_error(&self) -> Option<String> {
-        self.input_failure.get().cloned()
-    }
-
-    fn fail(&self, error: &str) {
-        self.input_failure.get_or_init(|| error.to_owned());
     }
 
     fn abort(self) {
@@ -532,7 +561,7 @@ impl HttpSession {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let error =
-                        TranscribeError::Network("worker result channel closed".to_string());
+                        TranscribeError::Internal("worker result channel closed".to_string());
                     for state in &mut chunk_states {
                         if !state.is_terminal() {
                             *state = ChunkState::Failed(error.clone());
@@ -552,21 +581,7 @@ impl HttpSession {
         }
 
         if cancelled {
-            let errors = chunk_states
-                .iter()
-                .enumerate()
-                .filter(|(_, state)| !state.is_terminal())
-                .map(|(index, _)| {
-                    (
-                        index,
-                        TranscribeError::Network("session cancelled".to_string()),
-                    )
-                })
-                .collect();
-            return Err(SessionError::PartialFailure {
-                errors,
-                partial_text: String::new(),
-            });
+            return Err(SessionError::Cancelled);
         }
 
         if timed_out {
@@ -577,15 +592,6 @@ impl HttpSession {
             });
         }
 
-        if let Some(error) = session.input_failure.into_inner() {
-            return Err(SessionError::InputFailure {
-                error,
-                partial_text: merge_texts(
-                    &collect_transcribed_texts(&chunk_states),
-                    session.config.language,
-                ),
-            });
-        }
         if chunk_states.is_empty() {
             return Err(SessionError::NoChunks);
         }
@@ -625,7 +631,7 @@ fn transcribe_chunk(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         transcriber.transcribe(chunk)
     }))
-    .unwrap_or_else(|_| Err(TranscribeError::Network("transcriber panicked".into())));
+    .unwrap_or_else(|_| Err(TranscribeError::Internal("transcriber panicked".into())));
     let _ = tx.send(WorkerEvent::Completed { index, result });
 }
 
@@ -696,7 +702,7 @@ fn collect_results(
                 // Should not happen after convergence completes.
                 errors.push((
                     index,
-                    TranscribeError::Network("chunk did not reach terminal state".to_string()),
+                    TranscribeError::Internal("chunk did not reach terminal state".to_string()),
                 ));
             }
         }
@@ -1030,15 +1036,15 @@ mod tests {
             if has_chunk {
                 orch.on_chunk_ready(SessionId(1), test_chunk());
             }
-            orch.fail_session(SessionId(1), "recorder overflow");
-            orch.fail_session(SessionId(1), "later fault");
+            orch.mark_input_incomplete(SessionId(1), InputFault::Overflow);
+            orch.mark_input_incomplete(SessionId(1), InputFault::Stream);
             assert_eq!(
                 orch.recording_error(SessionId(1)).as_deref(),
-                Some("recorder overflow")
+                Some("Recorder backlog exceeded its capacity")
             );
             assert!(matches!(orch.finish_session(SessionId(1)),
                 Err(SessionError::InputFailure { error, partial_text })
-                if error == "recorder overflow"
+                if error == InputFault::Overflow
                     && partial_text == if has_chunk { "prefix" } else { "" }));
         }
     }
@@ -1160,8 +1166,7 @@ mod tests {
                 partial_text,
             }) => {
                 assert_eq!(errors.len(), 1);
-                assert!(matches!(&errors[0], (3, TranscribeError::Network(message))
-                    if message == "worker queue full"));
+                assert!(matches!(&errors[0], (3, TranscribeError::Backlog)));
                 assert_eq!(partial_text, "released released released released");
             }
             other => panic!("Expected queue failures with partial text, got {other:?}"),
@@ -1254,10 +1259,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "cancelled HTTP finish waited for convergence timeout"
         );
-        assert!(matches!(
-            result,
-            Err(SessionError::PartialFailure { partial_text, .. }) if partial_text.is_empty()
-        ));
+        assert!(matches!(result, Err(SessionError::Cancelled)));
         drop(orchestrator);
         drop(release);
         assert!(matches!(

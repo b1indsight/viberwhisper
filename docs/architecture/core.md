@@ -145,10 +145,10 @@ Realtime connection/audio details live in
 [dictation](dictation.md).
 
 `SessionBackend` retains the HTTP transcriber and configuration or the Realtime `DictationWorker`
-across recordings. Each recording gets its own `TranscriptionSession`, which forwards
-`on_chunk_ready`, `recording_error`, `fail`, `abort`, and `finish` to
-`HttpSession` or `RealtimeSession`. Each session handles its own input failures and cancellation.
-Both return `Result<Transcript, SessionError>` from `finish`.
+across recordings. Each recording gets its own `TranscriptionSession`, which routes chunks,
+abort and finish to `HttpSession` or `RealtimeSession`. Both return
+`Result<Transcript, SessionError>` from `finish`. The orchestrator tracks recorder faults
+for both backends independently of transcription errors.
 
 Desktop `finish_for_delivery` retains an optional single-use Realtime confirmation handle with
 the text. The preview worker returns final edited text through that handle only after successful
@@ -162,7 +162,7 @@ learning. HTTP results and partial failures carry no learning capability.
 - **Convergence Timeout**: Recorder stop and tail submission precede finalization. Closing the HTTP input starts the module-owned 30-second convergence budget for queued chunks and requests. An all-terminal registry proves no chunk results remain outstanding; the worker has no unregistered audio or tail. Timeout cancels remaining work and reports the number of pending chunks.
 - **Partial Failure**: If some chunks succeed and others fail, returns partial text with an error
 - **Bounded Queue**: Both HTTP workflows use the original capacity-two complete-chunk queue and one serial STT worker. Nonblocking submission marks a full/disconnected queue's rejected chunk as Failed; later chunks may still be accepted. Finalization reports these failures with partial text. It does not wait for queue space, expand capacity or introduce another queue.
-- **Input Integrity**: Recorder overflow wakes the UI through the existing audio-readiness event. `HttpSession::fail` keeps the first recorder error under the existing session mutex. Stop warnings also reach this method when stop precedes readiness handling. Finalization returns `InputFailure` with any completed text, including when no chunk was produced. Raw prompt-lab recorder warnings retain their original log-only behavior. HTTP has no short-frame decoder, shared fault notifier or separate EOF protocol.
+- **Input integrity.** Recorder overflow or a stream fault wakes the UI. The orchestrator keeps the first fault in `ActiveSessionInner::input_failure` under the session mutex, even when stop precedes the readiness event. An input failure preserves completed text and can be reported without any chunks. Raw prompt-lab capture logs recorder warnings separately.
 - **Memory Ownership**: Queued chunks are immutable shared WAV bytes. Rejected, stale, cancelled, or completed chunks are released by normal ownership drops; the orchestrator performs no chunk-file cleanup.
 - **Strict Session Routing**: start, chunk, finish, and abort operations carry `SessionId`; duplicate starts and mismatched IDs are rejected without replacing active work.
 
@@ -189,7 +189,9 @@ that must remain available for later sessions.
 | Variant | Description |
 |---|---|
 | `Routing(SessionRoutingError)` | No active session or a mismatched session ID |
-| `NoChunks` | Recording too short to produce any audio |
+| `NoChunks` | HTTP input closed without any submitted chunks. Without a recorder fault, desktop finalization ends quietly regardless of elapsed time. |
+| `Cancelled` | User dismissed recognition. No warning or text is delivered. |
+| `RecognitionFailure` | Recognition terminated before usable text was available. A typed cause selects the warning. |
 | `PartialFailure { partial_text, errors }` | One or more chunks failed; includes any successful text |
 | `InputFailure { partial_text, error }` | Recorder input failed; completed text remains available with an incomplete-recording warning and no learning capability |
 | `ConvergenceTimeout { partial_text, pending_count }` | Timeout hit, includes what was completed |

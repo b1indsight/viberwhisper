@@ -16,10 +16,10 @@ pub trait Transcriber: Send + Sync {
 }
 ```
 
-`WavChunk` is produced by either `AudioRecorder` or `WavChunkReader`. Realtime ordered merging is
-owned by `SessionOrchestrator`; offline conversion iterates `WavChunkReader` and uses the shared
-`text::merge_texts` helper. Prompt-lab regression follows the same offline chunk reader and merge
-path but deliberately bypasses post-processing.
+`AudioRecorder` supplies desktop chunks to `SessionOrchestrator`, which merges results in
+source order. Offline conversion reads fixed chunks through `WavChunkReader` and uses
+`text::merge_texts`. Ordinary [prompt-lab evaluation](prompt-lab.md#scoring-snapshot-and-execution)
+replays WAVs through the desktop pipeline, including configured post-processing.
 
 ## `ApiTranscriber`
 
@@ -31,11 +31,10 @@ by the module; chunk duration and size limits are owned by the audio producer.
 There is no separate validation pass: HTTP protocol and empty-model errors are reported by
 the request layer, while URL parse failures are returned immediately from construction.
 
-`TranscriberConfig::with_prompt` consumes one already resolved config and replaces only its prompt
-in memory. Prompt-lab uses this for configured baselines, prompt files, and explicit no-prompt runs;
-the persisted config document is never mutated. `metadata()` returns endpoint/model/language/prompt/
-temperature for dataset and run JSON while removing endpoint userinfo, query, and fragment data and
-never exposing `ApiAuth`.
+Prompt-lab applies prompt candidates to an isolated configuration before constructing the
+transcriber. `TranscriberConfig::metadata()` returns the endpoint, model, language, prompt
+and temperature for reports. It strips endpoint userinfo, query and fragment and omits
+authentication credentials.
 
 Initialization diagnostics reuse that sanitized endpoint. Send and response-body network errors
 remove reqwest's attached URL before formatting; requests still use the original endpoint and
@@ -43,34 +42,33 @@ authentication. Provider status/body errors remain available without attempting 
 response content. The process tracing subscriber writes diagnostics to stderr, not command stdout.
 
 Each request builds a multipart form containing `model`, `temperature`,
-`response_format=verbose_json`, optional `language` and `prompt`, plus an `audio.wav` file part. The
-part reads from a new `Cursor<Arc<[u8]>>`; retries share the original bytes and only recreate the
-reader and request body.
+`response_format=verbose_json`, optional `language` and `prompt`, plus an `audio.wav` file part.
+Each retry opens a new `Cursor<Arc<[u8]>>` over the same prepared bytes.
 
-## Silent-Chunk Gate
+## Speech detection before upload
 
-Before constructing a request, `ApiTranscriber::transcribe` asks the audio module whether the WAV
-contains an audible 50 ms RMS window. An effectively silent chunk returns `Ok("")` without HTTP or
-retry. A classification error logs a warning and fails open into the unchanged upload path, so
-local WAV analysis cannot silently discard input.
+`ApiTranscriber::transcribe` calls [`prepare_for_transcription`](audio.md#speech-detection-and-upload-loudness)
+once per chunk, before constructing a request. Even a tail shorter than one VAD frame
+needs a positive speech decision.
 
-The gate is deliberately per chunk because live chunks are uploaded while recording is still in
-progress. Existing ordered merging ignores empty segments, so silent chunks can surround voiced
-chunks without changing voiced order. If every chunk is silent, realtime finalization skips
-post-processing, history persistence, and injection; offline conversion also short-circuits before
-post-processing. Listener delivery, prompt-lab capture/evaluation, and offline conversion all share
-this one transcriber boundary. The gate detects near-silent energy, not general non-speech
-noise, and does not inspect provider-specific response metadata or recognized text.
+| Local result | HTTP behavior |
+| --- | --- |
+| Silence or no speech detected | Return `Ok("")` without sending a request. Ordered merging skips the empty result. |
+| WAV decoding, validation or final speech detection failed | Return `TranscribeError::Internal` before any request or retry. |
+| Speech detected | Upload the prepared WAV. If loudness adjustment alone fails, log a warning and upload the original WAV. |
+
+Desktop dictation, HTTP file conversion and HTTP prompt-lab runs share this check.
 
 ## Retry Budget
 
 - 4xx responses fail immediately.
-- 5xx and network errors retry once, for at most two attempts.
-- Each request has a 12-second timeout; the 1-second retry backoff keeps the worst-case window near
-  25 seconds and below the 30-second session convergence budget.
+- 5xx responses, network failures, timeouts and response parsing errors retry once.
+- Each attempt has a 12-second timeout. With a one-second backoff, two attempts can
+  take about 25 seconds. The desktop worker has a separate 30-second budget for
+  all pending chunks after input closes.
 
-`TranscribeError` preserves API status/body, network and response parsing failures, and the
-orchestrator-owned timeout variant.
+`TranscribeError` distinguishes local processing errors, API errors, network failures,
+timeouts and invalid responses.
 
 ## Test Double
 

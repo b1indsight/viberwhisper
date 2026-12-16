@@ -1,5 +1,6 @@
 #[cfg(feature = "diagnostic-logs")]
 use crate::core::{config::SecretValue, logging};
+use crate::transcriber::TranscribeError;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -8,7 +9,10 @@ use std::{
     collections::{HashSet, VecDeque},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
@@ -45,6 +49,37 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
+enum IdleDeadline {
+    Ping(Instant),
+    Writing(IdlePing),
+    Reply(Instant),
+}
+
+struct IdlePing {
+    deadline: Instant,
+    queued: bool,
+}
+
+impl IdlePing {
+    /// A microphone frame can interrupt either sink readiness or the flush.
+    /// Resume the same write with its original budget and only enqueue once.
+    async fn send<S>(&mut self, socket: &mut WebSocketStream<S>) -> Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        timeout_at(self.deadline, async {
+            if !self.queued {
+                socket.feed(Message::Ping(Vec::new().into())).await?;
+                self.queued = true;
+            }
+            socket.flush().await
+        })
+        .await
+        .context("Realtime idle ping send timeout")??;
+        Ok(())
+    }
+}
+
 pub(super) enum SegmentOutcome {
     Valid(DictationResult),
     /// The server reached `response.done`, so the socket stays synchronized and
@@ -60,6 +95,7 @@ pub(super) struct Connection {
     segment: Option<Segment>,
     response_pending: Option<String>,
     pending_events: VecDeque<Value>,
+    idle_deadline: Option<IdleDeadline>,
     #[cfg(feature = "diagnostic-logs")]
     diagnostic_model: String,
     #[cfg(feature = "diagnostic-logs")]
@@ -89,8 +125,12 @@ impl Connection {
         )
         .await
         .context("Realtime connection timeout")?
-        .map_err(|_| {
-            anyhow::anyhow!("Realtime WebSocket handshake failed (check endpoint/authentication)")
+        .map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => TranscribeError::Api {
+                status: response.status().as_u16(),
+                body: String::new(),
+            },
+            _ => TranscribeError::Network("Realtime WebSocket handshake failed".into()),
         })?;
         let mut connection = Self {
             socket,
@@ -100,6 +140,7 @@ impl Connection {
             segment: None,
             response_pending: None,
             pending_events: VecDeque::new(),
+            idle_deadline: None,
             #[cfg(feature = "diagnostic-logs")]
             diagnostic_model: settings.model.clone(),
             #[cfg(feature = "diagnostic-logs")]
@@ -155,7 +196,7 @@ impl Connection {
                 .socket
                 .next()
                 .await
-                .context("Realtime connection closed")??
+                .ok_or_else(|| TranscribeError::Network("Realtime connection closed".into()))??
             {
                 Message::Text(text) => {
                     let event: Value =
@@ -169,13 +210,15 @@ impl Connection {
                             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .take(80)
                             .collect();
-                        bail!(
+                        bail!(TranscribeError::Service(format!(
                             "Realtime server rejected an operation ({code}); check protocol compatibility"
-                        );
+                        )));
                     }
                     return Ok(event);
                 }
-                Message::Close(_) => bail!("Realtime connection closed"),
+                Message::Close(_) => bail!(TranscribeError::Network(
+                    "Realtime connection closed".into()
+                )),
                 Message::Ping(_) => self.socket.flush().await?,
                 Message::Pong(_) => {}
                 _ => bail!("unsupported Realtime binary event"),
@@ -198,21 +241,33 @@ impl Connection {
     }
 
     async fn idle_with(&mut self, ping_interval: Duration, pong_timeout: Duration) -> Result<()> {
+        // A locally buffered VAD candidate interrupts this future on every frame.
+        // Keep the active deadline on the socket until network activity or an upload.
         loop {
-            match timeout(ping_interval, self.read_idle_frame()).await {
-                Ok(result) => {
-                    result?;
+            let deadline = self
+                .idle_deadline
+                .get_or_insert_with(|| IdleDeadline::Ping(Instant::now() + ping_interval));
+            match deadline {
+                IdleDeadline::Ping(at) => {
+                    if let Ok(result) = timeout_at(*at, self.read_idle_frame()).await {
+                        result?;
+                        self.idle_deadline = None;
+                        continue;
+                    }
+                    self.idle_deadline = Some(IdleDeadline::Writing(IdlePing {
+                        deadline: Instant::now() + pong_timeout,
+                        queued: false,
+                    }));
                 }
-                Err(_) => {
-                    timeout(
-                        pong_timeout,
-                        self.socket.send(Message::Ping(Vec::new().into())),
-                    )
-                    .await
-                    .context("Realtime idle ping send timeout")??;
-                    timeout(pong_timeout, self.read_idle_frame())
+                IdleDeadline::Writing(ping) => {
+                    ping.send(&mut self.socket).await?;
+                    self.idle_deadline = Some(IdleDeadline::Reply(Instant::now() + pong_timeout));
+                }
+                IdleDeadline::Reply(at) => {
+                    timeout_at(*at, self.read_idle_frame())
                         .await
                         .context("Realtime idle pong timeout")??;
+                    self.idle_deadline = None;
                 }
             }
         }
@@ -226,7 +281,7 @@ impl Connection {
             .socket
             .next()
             .await
-            .context("Realtime connection closed")??
+            .ok_or_else(|| TranscribeError::Network("Realtime connection closed".into()))??
         {
             Message::Text(text) => {
                 let event: Value =
@@ -245,7 +300,9 @@ impl Connection {
                 }
                 Ok(())
             }
-            Message::Close(_) => bail!("Realtime connection closed"),
+            Message::Close(_) => bail!(TranscribeError::Network(
+                "Realtime connection closed".into()
+            )),
             Message::Ping(_) => {
                 self.socket.flush().await?;
                 Ok(())
@@ -255,8 +312,14 @@ impl Connection {
         }
     }
 
+    /// Local buffering alone does not start a segment on this connection.
+    pub(super) fn has_segment(&self) -> bool {
+        self.segment.is_some()
+    }
+
     /// Declare the exact model prefix before uploading any part of this segment.
     pub async fn begin(&mut self, stable: &StablePrefix, correlation: &str) -> Result<()> {
+        self.idle_deadline = None;
         ensure!(
             self.segment.is_none(),
             "previous Realtime segment has not been cleaned up"

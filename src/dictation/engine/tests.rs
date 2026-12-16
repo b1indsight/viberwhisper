@@ -57,7 +57,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 (24_001, SHORT),
                 (47_999, SHORT),
                 (48_000, NORMAL),
-                (511, SHORT),
+                (1200, SHORT),
                 (48_001, NORMAL),
             ]
         };
@@ -98,7 +98,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 delete_segment(&mut socket, &audio).await;
             }
         });
-        let mut connection = Connection::connect(&settings, None).await.unwrap();
+        let mut connection = Some(Connection::connect(&settings, None).await.unwrap());
         let wav = speech_frame();
         let (rate, speech) = crate::audio::decode_mono(&wav).unwrap();
         let voice = PcmResampler::new(rate, 24_000)
@@ -107,11 +107,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
             .unwrap();
         let mut memory = seed.memory(100);
         for (index, (length, _)) in segments.into_iter().enumerate() {
-            let pcm: Vec<_> = if length < 768 {
-                vec![1_000; length]
-            } else {
-                voice.iter().copied().cycle().take(length).collect()
-            };
+            let pcm: Vec<_> = voice.iter().copied().cycle().take(length).collect();
             let mut recording = Recording::for_evaluation(format!("sample:duration-{index}"), 100);
             recording
                 .push(
@@ -145,9 +141,11 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
             .unwrap()
             .push(&speech, true)
             .unwrap();
-        let mut pcm = speech.clone();
-        pcm.extend(vec![0; 48_000]);
-        pcm.extend(speech);
+        // Quiet after a short word would previously commit before two seconds.
+        // The second word is a sub-second stop tail and must still be delivered.
+        let mut pcm = speech[..14_400].to_vec();
+        pcm.resize(48_000, 0);
+        pcm.extend_from_slice(&speech[..19_200]);
         let (listener, settings) = listen().await;
         let server = tokio::spawn(async move {
             let mut socket = accept_session(&listener).await;
@@ -176,15 +174,22 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
             }
             segments
         });
-        let mut connection = Connection::connect(&settings, None).await.unwrap();
+        let mut connection = Some(Connection::connect(&settings, None).await.unwrap());
         let mut recording = Recording::new(mode);
         let mut memory = Memory::frozen(Default::default());
-        for packet in pcm.chunks(8191) {
+        for (index, packet) in pcm.chunks(8191).enumerate() {
+            // A single packet can close a silent segment and start a voiced one.
+            // Evidence from the second must never authorize uploading the first.
+            let mut input = Vec::new();
+            if mode == Segmentation::PauseAware && index == 0 {
+                input.resize(30 * 24_000, 0);
+            }
+            input.extend_from_slice(packet);
             recording
                 .push(
                     &mut connection,
                     &mut memory,
-                    &crate::audio::chunk::encode_i16_wav(packet, 24_000).unwrap(),
+                    &crate::audio::chunk::encode_i16_wav(&input, 24_000).unwrap(),
                 )
                 .await
                 .unwrap();
@@ -207,7 +212,8 @@ async fn pause_commits_contiguous_audio_while_fixed_conversion_keeps_one_segment
             "never trim, overlap or upload the next segment early"
         );
         if mode == Segmentation::PauseAware {
-            assert!((72_000..120_000).contains(&segments[0].len()));
+            assert_eq!(segments[0].len(), 48_000);
+            assert_eq!(segments[1].len(), 19_200);
             assert_eq!(recording.text(None), "repeat repeat");
         }
     }
@@ -262,29 +268,91 @@ async fn failed_recording_reconnects_with_a_complete_prefix_and_fresh_audio() {
 }
 
 #[tokio::test]
+async fn leading_silence_does_not_postpone_ping_or_pong_timeout() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // A user may pause before speaking on a reused socket. Leave the server
+    // unread so the client must retire it despite a silent frame every 200 ms.
+    let (listener, settings) = listen().await;
+    let (client, mut server) = tokio::join!(
+        Connection::connect(&settings, None),
+        accept_session(&listener)
+    );
+    let mut connection = Some(client.unwrap());
+    let (tx, mut frames) = async_mpsc::channel(1);
+    let quiet = crate::audio::chunk::encode_i16_wav(&[0; 3200], 16_000).unwrap();
+    let speech = speech_frame();
+    tokio::time::pause();
+    {
+        let waiting = first_audible_frame(&mut connection, &mut frames);
+        tokio::pin!(waiting);
+        for _ in 0..200 {
+            tx.try_send(quiet.clone()).unwrap();
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        tx.try_send(speech.clone()).unwrap();
+        assert_eq!(waiting.await.unwrap().bytes(), speech.bytes());
+    }
+    assert!(
+        connection.is_none(),
+        "unanswered Ping should retire the socket"
+    );
+    tokio::time::resume();
+    assert!(matches!(server.next().await, Some(Ok(Message::Ping(_)))));
+}
+
+#[tokio::test]
+async fn empty_and_unvoiced_recordings_finish_without_a_realtime_service() {
+    // A hotkey tap may capture nothing, silence or an audible click. None
+    // should turn into a network failure when the service is offline.
+    let (listener, settings) = listen().await;
+    drop(listener);
+    tokio::task::spawn_blocking(move || {
+        let engine = SessionOrchestrator::new_realtime(settings, None, None, None).unwrap();
+        let recordings = [vec![], vec![0; 160], vec![1000; 160], vec![1000; 16_000]];
+        for (index, samples) in recordings.iter().enumerate() {
+            let id = SessionId(index as u64);
+            engine.start_session(id).unwrap();
+            if !samples.is_empty() {
+                let frame = crate::audio::chunk::encode_i16_wav(samples, 16_000).unwrap();
+                assert_eq!(contains_audible_window(&frame).unwrap(), samples[0] != 0);
+                engine.on_chunk_ready(id, frame);
+            }
+            assert!(engine.finish_for_delivery(id).unwrap().text.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
-    // Silence has no committed audio item, but still owns a declared text item.
-    // Both a full 30-second segment and its tail must clear audio and delete text.
+    // After speech, neither a full silent segment nor its tail may declare a
+    // prefix. The next message on the reused socket must belong to new speech.
     let (listener, settings) = listen().await;
     let server = tokio::spawn(async move {
         let mut socket = accept_session(&listener).await;
-        for prefix in ["silent-limit", "silent-tail"] {
-            declare_prefix(&mut socket, prefix).await;
-            expect_event(&mut socket, "input_audio_buffer.clear").await;
-            send_json(&mut socket, json!({"type":"input_audio_buffer.cleared"})).await;
-            crate::dictation::test_support::delete_audio(&mut socket, prefix).await;
+        for id in ["initial", "voiced"] {
+            let prefix = format!("prefix-{id}");
+            declare_prefix(&mut socket, &prefix).await;
+            let uploaded = commit_audio(&mut socket, id).await;
+            if id == "voiced" {
+                let (rate, speech) = crate::audio::decode_mono(&speech_frame()).unwrap();
+                assert_eq!(uploaded.len(), speech.len() * 24_000 / rate as usize * 2);
+            }
+            let request = expect_event(&mut socket, "response.create").await;
+            assert_eq!(request["response"]["input"][0]["id"], prefix);
+            complete_response(
+                &mut socket,
+                &request,
+                &format!("{id}-response"),
+                r#"{"memory_candidates":[],"context":"未知语境","text":"有声音"}"#,
+            )
+            .await;
+            delete_segment(&mut socket, id).await;
         }
-        commit_segment(&mut socket, "voiced").await;
-        let request = expect_event(&mut socket, "response.create").await;
-        assert_eq!(request["response"]["input"][0]["id"], "prefix-voiced");
-        complete_response(
-            &mut socket,
-            &request,
-            "voiced-response",
-            r#"{"memory_candidates":[],"context":"未知语境","text":"有声音"}"#,
-        )
-        .await;
-        delete_segment(&mut socket, "voiced").await;
     });
     timeout(
         Duration::from_secs(10),
@@ -294,21 +362,72 @@ async fn silence_and_empty_recordings_leave_no_prefix_for_the_next_recording() {
                 let id = SessionId(turn);
                 engine.start_session(id).unwrap();
                 if turn == 0 {
+                    engine.on_chunk_ready(id, speech_frame());
                     engine.on_chunk_ready(
                         id,
-                        crate::audio::chunk::encode_i16_wav(&vec![0; 720_001], 24000).unwrap(),
+                        crate::audio::chunk::encode_i16_wav(&vec![0; 35 * 16_000], 16_000).unwrap(),
                     );
                 } else if turn == 2 {
+                    engine.on_chunk_ready(
+                        id,
+                        crate::audio::chunk::encode_i16_wav(&[0; 160], 16_000).unwrap(),
+                    );
                     engine.on_chunk_ready(id, speech_frame());
                 }
                 let text = engine.finish_for_delivery(id).unwrap().text;
-                assert_eq!(text, if turn == 2 { "有声音" } else { "" });
+                assert_eq!(text, if turn == 1 { "" } else { "有声音" });
             }
         }),
     )
     .await
     .unwrap()
     .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_segments_after_disconnect_wait_for_speech_before_reconnecting() {
+    // The server closes after the first word. A silent hard-limit segment
+    // must not start a new request before the next word arrives.
+    let (listener, settings) = listen().await;
+    let server = tokio::spawn(async move {
+        for id in ["first", "second"] {
+            let mut socket = accept_session(&listener).await;
+            commit_segment(&mut socket, id).await;
+            let request = expect_event(&mut socket, "response.create").await;
+            complete_response(
+                &mut socket,
+                &request,
+                id,
+                &json!({"memory_candidates":[],"context":"未知语境","text":id}).to_string(),
+            )
+            .await;
+            delete_segment(&mut socket, id).await;
+            if id == "first" {
+                socket.close(None).await.unwrap();
+            }
+        }
+    });
+    let result = timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let engine =
+                SessionOrchestrator::new_realtime(settings, None, None, Some("en".into())).unwrap();
+            let id = SessionId(1);
+            engine.start_session(id).unwrap();
+            engine.on_chunk_ready(id, speech_frame());
+            engine.on_chunk_ready(
+                id,
+                crate::audio::chunk::encode_i16_wav(&vec![0; 35 * 16_000], 16_000).unwrap(),
+            );
+            engine.on_chunk_ready(id, speech_frame());
+            engine.finish_session(id)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.unwrap(), "first second");
     server.await.unwrap();
 }
 
@@ -495,19 +614,22 @@ async fn disconnect_after_completed_response_preserves_only_validated_text() {
         let path = directory.path().join("memory.json");
         let engine =
             SessionOrchestrator::new_realtime(settings, None, Some(path.clone()), None).unwrap();
-        let error = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let id = SessionId(1);
             engine.start_session(id).unwrap();
             engine.on_chunk_ready(id, speech_frame());
-            engine.finish_session(id).unwrap_err()
+            engine.finish_session(id)
         })
         .await
         .unwrap();
-        let SessionError::PartialFailure { partial_text, .. } = error else {
-            panic!("expected cleanup/validation failure")
-        };
-        assert_eq!(partial_text, if valid { "已完成。" } else { "" });
-        assert!(!path.exists(), "cleanup failure must not commit memory");
+        if valid {
+            assert_eq!(result.unwrap(), "已完成。");
+        } else {
+            assert!(
+                matches!(result, Err(SessionError::PartialFailure { partial_text, .. }) if partial_text.is_empty())
+            );
+        }
+        assert!(!path.exists(), "unconfirmed text must not commit memory");
         server.await.unwrap();
     }
 }
@@ -595,8 +717,12 @@ async fn completed_segment_survives_faults_but_not_user_cancellation() {
                 SessionError::Routing(SessionRoutingError::NoActiveSession { .. })
             ));
         } else {
-            let SessionError::PartialFailure { partial_text, .. } = error else {
-                panic!("expected partial failure");
+            let partial_text = match (stop, error) {
+                (Stop::RecorderFailure, SessionError::InputFailure { partial_text, .. })
+                | (Stop::QueueOverflow, SessionError::PartialFailure { partial_text, .. }) => {
+                    partial_text
+                }
+                other => panic!("unexpected fault: {other:?}"),
             };
             assert_eq!(partial_text, "保留这一段。", "{stop:?}");
         }
@@ -702,7 +828,11 @@ async fn provisional_text_precedes_completion_but_only_validated_final_text_is_d
                 assert_eq!(progress.latest(), transcript.text);
                 drop(transcript); // No confirmation: no history/memory side effect.
             }
-            (_, Err(SessionError::PartialFailure { partial_text, .. })) => {
+            ("cancelled", Err(SessionError::Cancelled)) => {}
+            (
+                "incomplete" | "mismatched_final",
+                Err(SessionError::PartialFailure { partial_text, .. }),
+            ) => {
                 assert!(partial_text.is_empty())
             }
             other => panic!("unexpected stream outcome: {other:?}"),

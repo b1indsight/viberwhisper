@@ -30,6 +30,10 @@ impl Identity {
                 "desktop-recognition-v1"
                     | "desktop-recognition-short-audio-v1"
                     | "desktop-recognition-reference-text-v1"
+                    | "desktop-realtime-min-segment-v2"
+                    | "desktop-realtime-speech-gate-v3"
+                    | "desktop-http-min-segment-v2"
+                    | "desktop-http-speech-gate-v3"
             ) && [&self.config_sha256, &self.memory_sha256]
                 .into_iter()
                 .all(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -116,9 +120,9 @@ impl Runner {
         settings.dictation.prompt_components = None;
         let identity = Identity {
             policy: if recognition.is_realtime() {
-                "desktop-recognition-reference-text-v1"
+                "desktop-realtime-speech-gate-v3"
             } else {
-                "desktop-recognition-short-audio-v1"
+                "desktop-http-speech-gate-v3"
             }
             .into(),
             config_sha256: sha256_bytes(&serde_json::to_vec(&settings)?),
@@ -171,6 +175,8 @@ impl Runner {
         let mut error = result.as_ref().err().map(|error| {
             match error {
                 SessionError::NoChunks => "no audio chunks to transcribe",
+                SessionError::Cancelled => "recording cancelled",
+                SessionError::RecognitionFailure(_) => "recognition failed",
                 SessionError::Routing(_) => "recognition routing failed",
                 SessionError::InputFailure { .. } => "recording input is incomplete",
                 SessionError::PartialFailure { .. } => "some audio chunks failed",

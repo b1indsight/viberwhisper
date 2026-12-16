@@ -17,6 +17,11 @@ const FRAME: usize = 512;
 const CONTEXT: usize = 64;
 pub(super) const SPEECH_THRESHOLD: f32 = 0.2;
 
+/// Source samples per channel needed for one complete inference frame.
+pub(super) fn frame_samples(rate: u32) -> usize {
+    (u64::from(rate) * FRAME as u64).div_ceil(SAMPLE_RATE as u64) as usize
+}
+
 /// An analysis frame's source interval, independent of when resampling returns it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FrameScore {
@@ -206,9 +211,6 @@ fn classify_channel(
     samples: &[f32],
     mut predict: impl FnMut(&[f32]) -> Result<f32>,
 ) -> Result<bool> {
-    if samples.len() < FRAME {
-        return Ok(true);
-    }
     for frame in samples.chunks(FRAME) {
         let mut padded = [0.0; FRAME];
         padded[..frame.len()].copy_from_slice(frame);
@@ -352,8 +354,16 @@ mod tests {
     }
 
     #[test]
-    fn short_inputs_pass_and_partial_tail_speech_is_preserved() {
-        assert!(classify_channel(&[0.0; 100], |_| panic!("too short for VAD")).unwrap());
+    fn partial_frames_are_padded_for_inference_and_tail_speech_is_preserved() {
+        assert!(
+            !classify_channel(&[1.0; 100], |frame| {
+                assert_eq!(frame.len(), FRAME);
+                assert_eq!(&frame[..100], &[1.0; 100]);
+                assert!(frame[100..].iter().all(|sample| *sample == 0.0));
+                Ok(0.1)
+            })
+            .unwrap()
+        );
         for (probability, speech) in [(0.1999, false), (0.2, true), (0.3, true)] {
             assert_eq!(
                 classify_channel(&[0.0; 512], |_| Ok(probability)).unwrap(),

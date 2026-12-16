@@ -1,4 +1,4 @@
-//! Shared upload preparation. Source WAVs remain immutable and failures preserve upload.
+//! Shared speech detection for sealed segments and loudness adjustment for HTTP.
 
 use std::io::Cursor;
 
@@ -8,54 +8,37 @@ use tracing::{info, warn};
 
 use super::{MAX_CHUNK_SIZE_BYTES, WavChunk, contains_audible_window, vad};
 
-/// Classifies a complete streamed segment without changing already uploaded gain or timing.
-pub(crate) fn contains_speech_for_dictation(chunk: &WavChunk) -> Result<bool> {
+/// Only positive evidence permits upload. Keep detection errors distinct from silence.
+fn speech_pcm(chunk: &WavChunk) -> Result<Option<DecodedWav>> {
     if !contains_audible_window(chunk)? {
-        return Ok(false);
+        info!("Skipping effectively silent audio chunk");
+        return Ok(None);
     }
     let pcm = DecodedWav::read(chunk)?;
-    chunk.speech.map_or_else(|| vad::contains_speech(&pcm), Ok)
-}
-
-/// Returns `None` for silence/non-speech, otherwise one immutable payload for all retries.
-pub fn prepare_for_transcription(chunk: &WavChunk) -> Option<WavChunk> {
-    prepare_with_vad(chunk, vad::contains_speech)
-}
-
-fn prepare_with_vad(
-    chunk: &WavChunk,
-    classify: impl FnOnce(&DecodedWav) -> Result<bool>,
-) -> Option<WavChunk> {
-    match contains_audible_window(chunk) {
-        Ok(false) => {
-            info!("Skipping effectively silent audio chunk");
-            return None;
-        }
-        Ok(true) => {}
-        Err(error) => {
-            warn!(%error, "Could not classify audio signal; preserving original upload");
-            return Some(chunk.clone());
-        }
+    let speech = chunk
+        .speech
+        .map_or_else(|| vad::contains_speech(&pcm), Ok)?;
+    if !speech {
+        info!("Skipping audio chunk without detected speech");
+        return Ok(None);
     }
-    let pcm = match DecodedWav::read(chunk) {
-        Ok(pcm) => pcm,
-        Err(error) => {
-            warn!(%error, "Could not decode audio for preprocessing; preserving original upload");
-            return Some(chunk.clone());
-        }
+    Ok(Some(pcm))
+}
+
+/// Check a sealed Realtime segment when streaming analysis has not opened the upload.
+pub(crate) fn contains_speech_for_dictation(chunk: &WavChunk) -> Result<bool> {
+    Ok(speech_pcm(chunk)?.is_some())
+}
+
+/// Returns one immutable HTTP payload for retries, `None` for non-speech, or a detection error.
+pub fn prepare_for_transcription(chunk: &WavChunk) -> Result<Option<WavChunk>> {
+    let Some(pcm) = speech_pcm(chunk)? else {
+        return Ok(None);
     };
-    match chunk.speech.map_or_else(|| classify(&pcm), Ok) {
-        Ok(false) => {
-            info!("Skipping audio chunk without detected speech");
-            return None;
-        }
-        Ok(true) => {}
-        Err(error) => warn!(%error, "Voice detection unavailable; continuing transcription"),
-    }
-    Some(pcm.adjust(chunk).unwrap_or_else(|error| {
+    Ok(Some(pcm.adjust(chunk).unwrap_or_else(|error| {
         warn!(%error, "Could not adjust audio loudness; preserving original upload");
         chunk.clone()
-    }))
+    })))
 }
 
 /// Fully validated, interleaved samples normalized to digital full scale.
@@ -119,34 +102,18 @@ mod tests {
 
     #[test]
     fn cached_segment_evidence_skips_inference_but_not_energy_validation() {
-        // Recorder evidence belongs to this immutable WAV; HTTP and Realtime
-        // must not start a second detector with a different recurrent state.
-        let audible = encode_i16_wav(&[1_000; 800], 16_000).unwrap();
+        // Whole-segment VAD rejects 4 kHz, so either cached decision would
+        // fail if the shared gate unnecessarily ran inference a second time.
+        let audible = encode_i16_wav(&[1_000; 80], 4_000).unwrap();
+        let err = contains_speech_for_dictation(&audible).unwrap_err();
+        assert!(err.to_string().contains("unsupported VAD input rate"));
         for speech in [false, true] {
             let cached = audible.clone().with_speech(Some(speech));
-            assert_eq!(cached.shared_bytes(), audible.shared_bytes());
-            assert_eq!(contains_speech_for_dictation(&cached).unwrap(), speech);
-            assert_eq!(
-                prepare_with_vad(&cached, |_| panic!("cached evidence must skip inference"))
-                    .is_some(),
-                speech
-            );
+            assert_eq!(speech_pcm(&cached).unwrap().is_some(), speech);
         }
-        let silent = encode_i16_wav(&[0; 800], 16_000)
-            .unwrap()
-            .with_speech(Some(true));
-        assert!(!contains_speech_for_dictation(&silent).unwrap());
-        assert!(prepare_with_vad(&silent, |_| panic!("silence must skip inference")).is_none());
-    }
-
-    #[test]
-    fn silence_precedes_vad_and_vad_failure_still_prepares_upload() {
-        let silent = encode_i16_wav(&[0; 800], 16_000).unwrap();
-        assert!(prepare_with_vad(&silent, |_| panic!("silence must skip inference")).is_none());
-        let audible = encode_i16_wav(&[1_000; 800], 16_000).unwrap();
-        assert!(prepare_with_vad(&audible, |_| Ok(false)).is_none());
-        let prepared = prepare_with_vad(&audible, |_| anyhow::bail!("inference failed")).unwrap();
-        assert_eq!(DecodedWav::read(&prepared).unwrap().samples.len(), 800);
-        assert!(DecodedWav::read(&prepared).unwrap().samples[0] > 0.09);
+        let silent = encode_i16_wav(&[0; 80], 4_000).unwrap();
+        assert!(speech_pcm(&silent).unwrap().is_none());
+        let cached = silent.with_speech(Some(true));
+        assert!(speech_pcm(&cached).unwrap().is_none());
     }
 }
