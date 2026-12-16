@@ -144,6 +144,12 @@ and convergence rules below apply equally to fixed raw capture and already-segme
 Realtime connection/audio details live in
 [dictation](dictation.md).
 
+`SessionBackend` retains the HTTP transcriber and configuration or the Realtime `DictationWorker`
+across recordings. Each recording gets its own `TranscriptionSession`, which routes chunks,
+abort and finish to `HttpSession` or `RealtimeSession`. Both return
+`Result<Transcript, SessionError>` from `finish`. The orchestrator tracks recorder faults
+for both backends independently of transcription errors.
+
 Desktop `finish_for_delivery` retains an optional single-use Realtime confirmation handle with
 the text. The preview worker returns final edited text through that handle only after successful
 delivery. The public string-only `finish_session` discards the handle; it cannot silently confirm
@@ -152,11 +158,11 @@ learning. HTTP results and partial failures carry no learning capability.
 ### HTTP Worker Concepts
 
 - **Chunk State Machine**: `Flushed → Uploading → Transcribed / Failed`
-- **Session-owned Results**: Each session exclusively owns `chunk_entries: Vec<ChunkEntry>`, tracking records rather than WAV data. Every complete chunk is registered at intake, including recorder stop-time tails. The worker reports `UploadStarted` and `Completed` through a session-specific channel; events update existing entries only.
+- **Session-owned Results**: Each HTTP session appends one state to `chunk_states: Vec<ChunkState>` for every chunk, including stop-time tails and failed submissions. The position is the chunk index. Worker events update states in place, so finalization reads results in recording order even when completions arrive out of order.
 - **Convergence Timeout**: Recorder stop and tail submission precede finalization. Closing the HTTP input starts the module-owned 30-second convergence budget for queued chunks and requests. An all-terminal registry proves no chunk results remain outstanding; the worker has no unregistered audio or tail. Timeout cancels remaining work and reports the number of pending chunks.
 - **Partial Failure**: If some chunks succeed and others fail, returns partial text with an error
 - **Bounded Queue**: Both HTTP workflows use the original capacity-two complete-chunk queue and one serial STT worker. Nonblocking submission marks a full/disconnected queue's rejected chunk as Failed; later chunks may still be accepted. Finalization reports these failures with partial text. It does not wait for queue space, expand capacity or introduce another queue.
-- **Input Integrity**: Recorder overflow wakes the UI through the existing audio-readiness event. Desktop delivery records the first recorder error in the session-owned `input_failure: Option<InputFault>`, under the existing session mutex. Stop warnings also reach this field when stop precedes readiness handling. Finalization returns `InputFailure` with any completed text, including when no chunk was produced; raw prompt-lab recorder warnings retain their original log-only behavior. HTTP has no short-frame decoder, shared fault notifier or separate EOF protocol.
+- **Input integrity.** Recorder overflow or a stream fault wakes the UI. The orchestrator keeps the first fault in `ActiveSessionInner::input_failure` under the session mutex, even when stop precedes the readiness event. An input failure preserves completed text and can be reported without any chunks. Raw prompt-lab capture logs recorder warnings separately.
 - **Memory Ownership**: Queued chunks are immutable shared WAV bytes. Rejected, stale, cancelled, or completed chunks are released by normal ownership drops; the orchestrator performs no chunk-file cleanup.
 - **Strict Session Routing**: start, chunk, finish, and abort operations carry `SessionId`; duplicate starts and mismatched IDs are rejected without replacing active work.
 
