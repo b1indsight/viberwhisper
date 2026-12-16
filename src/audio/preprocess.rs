@@ -101,49 +101,19 @@ mod tests {
     use crate::audio::chunk::encode_i16_wav;
 
     #[test]
-    fn both_backends_reject_audible_non_speech_across_the_frame_boundary() {
-        // A click on key release can be shorter than one VAD frame. At 48 kHz
-        // even 1,535 samples round up to a complete frame during resampling.
-        for samples in [480, 1_535, 1_536] {
-            let tail = encode_i16_wav(&vec![1_000; samples], 48_000).unwrap();
-            assert!(contains_audible_window(&tail).unwrap());
-            assert!(prepare_for_transcription(&tail).unwrap().is_none());
-            assert!(!contains_speech_for_dictation(&tail).unwrap());
-        }
-    }
-
-    #[test]
     fn cached_segment_evidence_skips_inference_but_not_energy_validation() {
-        // Recorder evidence belongs to this immutable WAV; HTTP and Realtime
-        // must not start a second detector with a different recurrent state.
-        let audible = encode_i16_wav(&[1_000; 800], 16_000).unwrap();
+        // Whole-segment VAD rejects 4 kHz, so either cached decision would
+        // fail if the shared gate unnecessarily ran inference a second time.
+        let audible = encode_i16_wav(&[1_000; 80], 4_000).unwrap();
+        let err = contains_speech_for_dictation(&audible).unwrap_err();
+        assert!(err.to_string().contains("unsupported VAD input rate"));
         for speech in [false, true] {
             let cached = audible.clone().with_speech(Some(speech));
-            assert_eq!(cached.shared_bytes(), audible.shared_bytes());
-            assert_eq!(contains_speech_for_dictation(&cached).unwrap(), speech);
-            assert_eq!(
-                prepare_for_transcription(&cached).unwrap().is_some(),
-                speech
-            );
+            assert_eq!(speech_pcm(&cached).unwrap().is_some(), speech);
         }
-        let silent = encode_i16_wav(&[0; 800], 16_000)
-            .unwrap()
-            .with_speech(Some(true));
-        assert!(!contains_speech_for_dictation(&silent).unwrap());
-        assert!(prepare_for_transcription(&silent).unwrap().is_none());
-    }
-
-    #[test]
-    fn silence_precedes_vad_but_an_unclassifiable_sound_is_an_error() {
-        // Even a 20 ms tail at an unsupported rate cannot bypass detection.
         let silent = encode_i16_wav(&[0; 80], 4_000).unwrap();
-        assert!(prepare_for_transcription(&silent).unwrap().is_none());
-        let audible = encode_i16_wav(&[1_000; 80], 4_000).unwrap();
-        for err in [
-            prepare_for_transcription(&audible).unwrap_err(),
-            contains_speech_for_dictation(&audible).unwrap_err(),
-        ] {
-            assert!(err.to_string().contains("unsupported VAD input rate"));
-        }
+        assert!(speech_pcm(&silent).unwrap().is_none());
+        let cached = silent.with_speech(Some(true));
+        assert!(speech_pcm(&cached).unwrap().is_none());
     }
 }

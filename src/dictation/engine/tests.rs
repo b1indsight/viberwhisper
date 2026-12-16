@@ -304,44 +304,23 @@ async fn leading_silence_does_not_postpone_ping_or_pong_timeout() {
 }
 
 #[tokio::test]
-async fn quick_silent_recordings_do_not_require_a_realtime_service() {
-    // Connecting on key-down could turn a silent tap into a network failure
-    // even when the user released the key before the first microphone callback.
+async fn empty_and_unvoiced_recordings_finish_without_a_realtime_service() {
+    // A hotkey tap may capture nothing, silence or an audible click. None
+    // should turn into a network failure when the service is offline.
     let (listener, settings) = listen().await;
     drop(listener);
     tokio::task::spawn_blocking(move || {
         let engine = SessionOrchestrator::new_realtime(settings, None, None, None).unwrap();
-        for frames in 0..=2 {
-            let id = SessionId(frames);
+        let recordings = [vec![], vec![0; 160], vec![1000; 160], vec![1000; 16_000]];
+        for (index, samples) in recordings.iter().enumerate() {
+            let id = SessionId(index as u64);
             engine.start_session(id).unwrap();
-            for _ in 0..frames {
-                engine.on_chunk_ready(
-                    id,
-                    crate::audio::chunk::encode_i16_wav(&[0; 160], 16_000).unwrap(),
-                );
+            if !samples.is_empty() {
+                let frame = crate::audio::chunk::encode_i16_wav(samples, 16_000).unwrap();
+                assert_eq!(contains_audible_window(&frame).unwrap(), samples[0] != 0);
+                engine.on_chunk_ready(id, frame);
             }
             assert!(engine.finish_for_delivery(id).unwrap().text.is_empty());
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn audible_noise_and_subframe_clicks_never_open_a_realtime_connection() {
-    // Both exceed the energy threshold. A background tone or a stop-time click
-    // must finish locally even if the configured service is offline.
-    let (listener, settings) = listen().await;
-    drop(listener);
-    tokio::task::spawn_blocking(move || {
-        let engine = SessionOrchestrator::new_realtime(settings, None, None, None).unwrap();
-        for samples in [vec![1000; 16_000], vec![1000; 160]] {
-            let frame = crate::audio::chunk::encode_i16_wav(&samples, 16_000).unwrap();
-            assert!(contains_audible_window(&frame).unwrap());
-            let id = SessionId(samples.len() as u64);
-            engine.start_session(id).unwrap();
-            engine.on_chunk_ready(id, frame);
-            assert!(engine.finish_session(id).unwrap().is_empty());
         }
     })
     .await

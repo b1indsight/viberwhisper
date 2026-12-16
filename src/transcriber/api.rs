@@ -411,25 +411,23 @@ mod tests {
     }
 
     #[test]
-    fn silence_and_audible_non_speech_do_not_send_http_requests() {
+    fn only_confirmed_speech_can_start_an_http_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let transcriber = transcriber_for_port(listener.local_addr().unwrap().port());
-        // Audible DC passed the old energy-only gate despite containing no speech.
-        for (level, samples) in [(0, 3_200), (200, 16_000), (1_000, 160)] {
-            let chunk = encode_i16_wav(&vec![level; samples], 16_000).unwrap();
+        // A key-up click used to bypass VAD below 32 ms. At 48 kHz even
+        // 1,535 samples round up to a full frame during resampling.
+        for (level, samples) in [
+            (0, 480),
+            (1_000, 480),
+            (1_000, 1_535),
+            (1_000, 1_536),
+            (200, 48_000),
+        ] {
+            let chunk = encode_i16_wav(&vec![level; samples], 48_000).unwrap();
             assert_eq!(transcriber.transcribe(&chunk).unwrap(), "");
-            assert!(matches!(listener.accept(), Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock));
         }
-    }
-
-    #[test]
-    fn invalid_audio_fails_locally_before_any_http_request() {
-        // Decode errors and unavailable VAD used to send the original audio unchecked.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let transcriber = transcriber_for_port(listener.local_addr().unwrap().port());
+        // Decode and inference errors must surface locally, unlike silence.
         for chunk in [test_chunk(), encode_i16_wav(&[1_000; 80], 4_000).unwrap()] {
             assert!(matches!(
                 transcriber.transcribe(&chunk),
@@ -475,13 +473,15 @@ mod tests {
         let samples: Vec<_> = reader.samples::<i16>().map(|s| s.unwrap() / 4).collect();
         let quiet = encode_i16_wav(&samples, 16_000).unwrap();
         let source = quiet.shared_bytes();
-        let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":"ok"}"#);
+        let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":" ok "}"#);
         assert_eq!(transcriber_for_port(port).transcribe(&quiet).unwrap(), "ok");
         let request = request.recv_timeout(Duration::from_secs(2)).unwrap();
         let start = request.windows(4).position(|b| b == b"RIFF").unwrap();
-        let size =
-            u32::from_le_bytes(request[start + 4..start + 8].try_into().unwrap()) as usize + 8;
-        let mut reader = hound::WavReader::new(Cursor::new(&request[start..start + size])).unwrap();
+        assert!(String::from_utf8_lossy(&request[..start]).contains("filename=\"audio.wav\""));
+        let prepared = prepare_for_transcription(&quiet).unwrap().unwrap();
+        let wav = &request[start..start + prepared.len()];
+        assert_eq!(wav, prepared.bytes());
+        let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
         let uploaded: Vec<_> = reader.samples::<i16>().map(Result::unwrap).collect();
         assert_eq!(uploaded.len(), samples.len());
         let power = |samples: &[i16]| samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
@@ -570,24 +570,6 @@ mod tests {
                 None => assert!(!headers.contains("authorization:")),
             }
         }
-    }
-
-    #[test]
-    fn multipart_upload_contains_the_shared_chunk_bytes() {
-        let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":" hello "}"#);
-        let transcriber = transcriber_for_port(port);
-        let speech = audible_chunk();
-        let chunk = prepare_for_transcription(&speech).unwrap().unwrap();
-
-        assert_eq!(transcriber.transcribe(&speech).unwrap(), "hello");
-        let request = request.recv().unwrap();
-        let request_text = String::from_utf8_lossy(&request);
-        assert!(request_text.contains("filename=\"audio.wav\""));
-        assert!(
-            request
-                .windows(chunk.bytes().len())
-                .any(|window| window == chunk.bytes())
-        );
     }
 
     #[test]

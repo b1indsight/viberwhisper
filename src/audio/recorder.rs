@@ -1160,20 +1160,16 @@ mod tests {
         for mode in [ChunkMode::Frames, ChunkMode::Pauses] {
             let mut recorder = recorder_for_buffer(Vec::new(), 3200);
             recorder.chunk_mode = mode;
-            recorder.active = Some(ActiveRecording::new(SessionId(1), 16_000, mode).unwrap());
-            assert!(matches!(
-                recorder.stop_recording(SessionId(1)),
-                RecorderStopOutcome::Stopped { chunks, warning: None, .. } if chunks.is_empty()
-            ));
-            assert!(!recorder.is_recording());
-
-            let mut empty = ActiveRecording::new(SessionId(2), 16_000, mode).unwrap();
-            empty.started_at -= Duration::from_secs(60);
-            recorder.active = Some(empty);
-            assert!(matches!(
-                recorder.stop_recording(SessionId(2)),
-                RecorderStopOutcome::Stopped { chunks, warning: None, .. } if chunks.is_empty()
-            ));
+            for elapsed in [Duration::ZERO, Duration::from_secs(60)] {
+                let mut empty = ActiveRecording::new(SessionId(1), 16_000, mode).unwrap();
+                empty.started_at -= elapsed;
+                recorder.active = Some(empty);
+                assert!(matches!(
+                    recorder.stop_recording(SessionId(1)),
+                    RecorderStopOutcome::Stopped { chunks, warning: None, .. } if chunks.is_empty()
+                ));
+                assert!(!recorder.is_recording());
+            }
             // CPAL can report failure before its first sample or after a short word.
             for samples in [vec![], vec![5000; 160]] {
                 let failed = ActiveRecording::new(SessionId(3), 16_000, mode).unwrap();
