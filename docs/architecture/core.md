@@ -144,7 +144,9 @@ and convergence rules below apply equally to fixed raw capture and already-segme
 Realtime connection/audio details live in
 [dictation](dictation.md).
 
-`SessionWorker` forwards `on_chunk_ready`, `recording_error`, `fail`, `abort`, and `finish` to
+`SessionBackend` retains the HTTP transcriber and configuration or the Realtime `DictationWorker`
+across recordings. Each recording gets its own `TranscriptionSession`, which forwards
+`on_chunk_ready`, `recording_error`, `fail`, `abort`, and `finish` to
 `HttpSession` or `RealtimeSession`. Each session handles its own input failures and cancellation.
 Both return `Result<Transcript, SessionError>` from `finish`.
 

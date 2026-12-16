@@ -185,6 +185,7 @@ enum WorkerEvent {
     },
 }
 
+/// Resources that the orchestrator reuses across recordings.
 enum SessionBackend {
     Http {
         transcriber: Arc<dyn Transcriber>,
@@ -195,15 +196,16 @@ enum SessionBackend {
 
 struct ActiveSessionInner {
     session_id: SessionId,
-    worker: SessionWorker,
+    transcription: TranscriptionSession,
 }
 
-enum SessionWorker {
+/// One recording's transcription, consumed by finish or abort.
+enum TranscriptionSession {
     Http(HttpSession),
     Realtime(RealtimeSession),
 }
 
-impl SessionWorker {
+impl TranscriptionSession {
     fn on_chunk_ready(&self, chunk: WavChunk) {
         match self {
             Self::Http(session) => session.on_chunk_ready(chunk),
@@ -292,21 +294,24 @@ impl SessionOrchestrator {
                 active: active.session_id,
             });
         }
-        let worker = match &self.backend {
+        let transcription = match &self.backend {
             SessionBackend::Http {
                 transcriber,
                 config,
-            } => SessionWorker::Http(HttpSession::new(
+            } => TranscriptionSession::Http(HttpSession::new(
                 session_id,
                 Arc::clone(transcriber),
                 config.clone(),
                 progress,
             )),
             SessionBackend::Realtime(worker) => {
-                SessionWorker::Realtime(worker.start_session(progress))
+                TranscriptionSession::Realtime(worker.start_session(progress))
             }
         };
-        *inner = Some(ActiveSessionInner { session_id, worker });
+        *inner = Some(ActiveSessionInner {
+            session_id,
+            transcription,
+        });
         info!(session_id = session_id.0, "Session started");
         Ok(())
     }
@@ -320,11 +325,14 @@ impl SessionOrchestrator {
             );
             return;
         };
-        session.worker.on_chunk_ready(chunk);
+        session.transcription.on_chunk_ready(chunk);
     }
 
     /// Detach only the requested session; stale stop/cancel events leave the active one intact.
-    fn take_session(&self, session_id: SessionId) -> Result<SessionWorker, SessionRoutingError> {
+    fn take_session(
+        &self,
+        session_id: SessionId,
+    ) -> Result<TranscriptionSession, SessionRoutingError> {
         let mut inner = self.inner.lock().unwrap();
         let active = inner.as_ref().ok_or(SessionRoutingError::NoActiveSession {
             requested: session_id,
@@ -335,10 +343,10 @@ impl SessionOrchestrator {
                 active: active.session_id,
             });
         }
-        Ok(inner.take().unwrap().worker)
+        Ok(inner.take().unwrap().transcription)
     }
 
-    /// Close input and collect the selected worker's completed or partial result.
+    /// Close input and collect the session's completed or partial result.
     #[cfg(any(test, feature = "dev-tools"))]
     pub fn finish_session(&self, session_id: SessionId) -> Result<String, SessionError> {
         self.finish_for_delivery(session_id)
@@ -363,21 +371,21 @@ impl SessionOrchestrator {
         inner
             .as_ref()
             .filter(|s| s.session_id == session_id)?
-            .worker
+            .transcription
             .recording_error()
     }
 
     pub fn fail_session(&self, session_id: SessionId, error: &str) {
         let inner = self.inner.lock().unwrap();
         if let Some(active) = inner.as_ref().filter(|s| s.session_id == session_id) {
-            active.worker.fail(error);
+            active.transcription.fail(error);
         }
     }
 
     /// Stop recording and persist accepted Realtime feedback during normal exit.
     pub fn shutdown(&self) {
         if let Some(session) = self.inner.lock().unwrap().take() {
-            session.worker.abort();
+            session.transcription.abort();
         }
         if let SessionBackend::Realtime(worker) = &self.backend {
             worker.shutdown();
