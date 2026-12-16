@@ -289,7 +289,9 @@ impl Transcriber for ApiTranscriber {
     #[instrument(name = "api_stt", skip(self, chunk), fields(bytes = chunk.len()))]
     fn transcribe(&self, chunk: &WavChunk) -> Result<String, TranscribeError> {
         info!("Starting transcription");
-        let Some(prepared) = prepare_for_transcription(chunk) else {
+        let Some(prepared) = prepare_for_transcription(chunk)
+            .map_err(|error| TranscribeError::Internal(error.to_string()))?
+        else {
             return Ok(String::new());
         };
         let text = self.upload_chunk_with_retry(&prepared)?;
@@ -414,7 +416,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let transcriber = transcriber_for_port(listener.local_addr().unwrap().port());
         // Audible DC passed the old energy-only gate despite containing no speech.
-        for (level, samples) in [(0, 3_200), (200, 16_000)] {
+        for (level, samples) in [(0, 3_200), (200, 16_000), (1_000, 160)] {
             let chunk = encode_i16_wav(&vec![level; samples], 16_000).unwrap();
             assert_eq!(transcriber.transcribe(&chunk).unwrap(), "");
             assert!(matches!(listener.accept(), Err(error)
@@ -423,12 +425,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_audio_fails_locally_before_any_http_request() {
+        // Decode errors and unavailable VAD used to send the original audio unchecked.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let transcriber = transcriber_for_port(listener.local_addr().unwrap().port());
+        for chunk in [test_chunk(), encode_i16_wav(&[1_000; 80], 4_000).unwrap()] {
+            assert!(matches!(
+                transcriber.transcribe(&chunk),
+                Err(TranscribeError::Internal(_))
+            ));
+        }
+        assert!(matches!(listener.accept(), Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
     fn retries_reuse_identical_prepared_audio() {
         #[cfg(feature = "diagnostic-logs")]
         let (log, dispatch) = logging::test_support::capture();
         #[cfg(feature = "diagnostic-logs")]
         let _guard = tracing::dispatcher::set_default(&dispatch);
-        let prepared = prepare_for_transcription(&audible_chunk()).unwrap();
+        let prepared = prepare_for_transcription(&audible_chunk())
+            .unwrap()
+            .unwrap();
         let (port, requests) =
             spawn_request_sequence(&["503 Service Unavailable", "200 OK"], r#"{"text":"ok"}"#);
         let transcriber = transcriber_for_port(port);
@@ -556,10 +576,10 @@ mod tests {
     fn multipart_upload_contains_the_shared_chunk_bytes() {
         let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":" hello "}"#);
         let transcriber = transcriber_for_port(port);
-        // Invalid WAV metadata must preserve the original upload, not discard speech.
-        let chunk = test_chunk();
+        let speech = audible_chunk();
+        let chunk = prepare_for_transcription(&speech).unwrap().unwrap();
 
-        assert_eq!(transcriber.transcribe(&chunk).unwrap(), "hello");
+        assert_eq!(transcriber.transcribe(&speech).unwrap(), "hello");
         let request = request.recv().unwrap();
         let request_text = String::from_utf8_lossy(&request);
         assert!(request_text.contains("filename=\"audio.wav\""));

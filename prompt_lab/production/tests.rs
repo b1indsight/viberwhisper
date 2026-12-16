@@ -227,7 +227,7 @@ fn ordinary_metadata_records_short_policy_but_literal_overrides_and_http_do_not(
     drop(runner);
     document.dictation.enabled = false;
     let runner = Runner::new(&document, None, None).unwrap();
-    assert_eq!(runner.identity.policy, "desktop-http-min-segment-v2");
+    assert_eq!(runner.identity.policy, "desktop-http-speech-gate-v3");
     assert!(runner.stt.short_prompt.is_none());
 }
 
@@ -432,7 +432,7 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
     .unwrap();
     let complete = crate::apply_review(&output, &review).unwrap();
     let runner = Runner::new(&document, None, Some(source.clone())).unwrap();
-    for variant in 0..6 {
+    for variant in 0..7 {
         let mut prior = complete.clone();
         match variant {
             0 => {
@@ -446,10 +446,12 @@ fn ordinary_http_matches_desktop_pcm_cleanup_and_learning_except_audio_prompt() 
                 prior.execution.as_mut().unwrap().policy =
                     "desktop-recognition-short-audio-v1".into()
             }
-            _ => {
+            5 => {
                 prior.execution.as_mut().unwrap().policy =
                     "desktop-recognition-reference-text-v1".into()
             }
+            // The previous HTTP baseline could upload audible sub-frame clicks.
+            _ => prior.execution.as_mut().unwrap().policy = "desktop-http-min-segment-v2".into(),
         }
         let mut next = request(
             &runner,

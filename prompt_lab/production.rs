@@ -33,6 +33,7 @@ impl Identity {
                     | "desktop-realtime-min-segment-v2"
                     | "desktop-realtime-speech-gate-v3"
                     | "desktop-http-min-segment-v2"
+                    | "desktop-http-speech-gate-v3"
             ) && [&self.config_sha256, &self.memory_sha256]
                 .into_iter()
                 .all(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -121,7 +122,7 @@ impl Runner {
             policy: if recognition.is_realtime() {
                 "desktop-realtime-speech-gate-v3"
             } else {
-                "desktop-http-min-segment-v2"
+                "desktop-http-speech-gate-v3"
             }
             .into(),
             config_sha256: sha256_bytes(&serde_json::to_vec(&settings)?),

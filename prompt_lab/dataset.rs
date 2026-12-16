@@ -875,7 +875,7 @@ mod tests {
             for chunk in chunks {
                 let chunk = chunk.unwrap();
                 let start = std::time::Instant::now();
-                survived |= prepare_for_transcription(&chunk).is_some();
+                survived |= prepare_for_transcription(&chunk).unwrap().is_some();
                 elapsed.push(start.elapsed());
             }
             if !survived {

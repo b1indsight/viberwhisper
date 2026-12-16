@@ -62,16 +62,15 @@ mutex serializes inference; recurrent state and context reset for every channel
 and chunk in the whole-chunk gate. Streaming analysis owns separate per-recording state;
 interleaved batch calls cannot reset it. Channels are analyzed separately to avoid phase cancellation. Rubato
 performs anti-aliased conversion to 16 kHz for analysis only, compensating delay
-and flushing its tail. Input rates outside 8–192 kHz bypass VAD with a diagnostic.
+and flushing its tail. Whole-chunk inference supports input rates of 8–192 kHz.
 
 Any 512-sample frame scoring at least 0.2 accepts the entire chunk. A trailing frame
-is zero-padded only for inference. Realtime also pads inputs shorter than one frame
-for inference and requires a positive result before uploading any part of a segment.
-HTTP accepts audible inputs shorter than 32 ms based on the source sample count per channel.
-This check precedes resampling so rounding cannot push a short tail into a full frame.
-Only a completely successful no-speech analysis suppresses an audible chunk. Model
-or resampling failures bypass VAD. Decode/non-finite-data and gain-encoding errors
-preserve original upload bytes. There is no first-launch model/runtime download.
+is zero-padded only for inference, including when the entire input is shorter than 32 ms.
+Both HTTP and Realtime require positive speech evidence before uploading any part of a segment.
+Silence and negative predictions finish quietly. If decoding or final inference fails, the
+segment stays local and the caller receives an error. If HTTP gain adjustment fails after a
+positive result, the original bytes remain eligible for upload. There is no first-launch
+model/runtime download.
 
 After energy and WAV validation, a segment's completed streaming evidence replaces the second
 whole-chunk detector run. Known speech needs no tail inference. Otherwise a copied recurrent state

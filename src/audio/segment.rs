@@ -170,8 +170,7 @@ impl Segmenter {
     fn speech_evidence(&self) -> Option<bool> {
         let detector = self.detector.as_ref()?;
         if self.open_samples < super::vad::frame_samples(self.rate) {
-            // A short tail has no complete independent frame. Let each backend
-            // apply its short-input policy instead of claiming detected speech.
+            // A short tail needs independent inference with zero padding.
             return None;
         }
         if self.speech_seen {

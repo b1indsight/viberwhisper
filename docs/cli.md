@@ -68,7 +68,8 @@ viberwhisper convert input.wav --output output.txt
 使用当前配置选择的识别路径：默认 HTTP STT，若启用 `dictation.enabled` 则使用 Realtime。
 转换前先准备、保存并重新读取配置；缺少配置时要求先运行 `setup`，写入失败不继续识别。
 HTTP 路径按 `post_process.enabled` 决定是否整理文字；失败时回退原始 STT。Realtime 不再调用第二个后处理服务。
-长 WAV 自动分段，静音分段会在请求前过滤。语言相关的分段拼接规则由 `transcription.language` 决定。
+长 WAV 自动分段，两种模式都只上传本地检出人声的分段。HTTP 对有声 WAV 的人声检测支持 8–192 kHz 采样率。
+语言相关的分段拼接规则由 `transcription.language` 决定。
 
 离线转写不显示确认气泡、不输入活动窗口、不写普通识别历史，也不读取、上传或更新个人语境记忆。
 `--output` 写入指定文件并覆盖其原有内容。

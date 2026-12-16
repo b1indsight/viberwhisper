@@ -241,15 +241,15 @@ The scoring policy is versioned as `stt-prompt-scoring-v2`:
 ## Two-Phase JSON Report
 
 A successful ordinary run writes schema-3 JSON with `execution.policy=desktop-realtime-speech-gate-v3`
-for Realtime or `desktop-http-min-segment-v2` for HTTP,
+for Realtime or `desktop-http-speech-gate-v3` for HTTP,
 credential-free saved-settings and normalized-initial-memory hashes, and the existing scoring fields.
 Only the candidate audio-prompt fields are excluded from the saved-settings hash. This conservatively
 requires other saved settings to match, including settings unused by a selected backend. It adds
 no worker clocks, acknowledgment protocol, stage traces or Memory replay. Historical schema-1/2
 reports remain readable, including `desktop-recognition-v1`; they cannot serve as a baseline for
 the new threshold/gate policy. Schema-3 reports from the withdrawn broader implementation require a rerun.
-Both policies enforce the two-second minimum for pause cuts. Realtime v3 gates every segment
-on local speech detection before upload. Earlier `desktop-realtime-min-segment-v2` reports and
+Both v3 policies enforce the two-second minimum for pause cuts and require local speech
+detection before upload. Earlier `desktop-realtime-min-segment-v2` and `desktop-http-min-segment-v2` reports and
 reports using `desktop-recognition-reference-text-v1` or `desktop-recognition-short-audio-v1`
 remain readable but cannot serve as current baselines.
 The new policy cannot compare with STT-only or explicit diagnostic execution, or with different
