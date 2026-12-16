@@ -152,7 +152,7 @@ learning. HTTP results and partial failures carry no learning capability.
 ### HTTP Worker Concepts
 
 - **Chunk State Machine**: `Flushed → Uploading → Transcribed / Failed`
-- **Session-owned Results**: Each session exclusively owns `chunk_entries: Vec<ChunkEntry>`, tracking records rather than WAV data. Every complete chunk is registered at intake, including recorder stop-time tails. The worker reports `UploadStarted` and `Completed` through a session-specific channel; events update existing entries only.
+- **Session-owned Results**: Each HTTP session appends one state to `chunk_states: Vec<ChunkState>` for every chunk, including stop-time tails and failed submissions. The position is the chunk index. Worker events update states in place, so finalization reads results in recording order even when completions arrive out of order.
 - **Convergence Timeout**: Recorder stop and tail submission precede finalization. Closing the HTTP input starts the module-owned 30-second convergence budget for queued chunks and requests. An all-terminal registry proves no chunk results remain outstanding; the worker has no unregistered audio or tail. Timeout cancels remaining work and reports the number of pending chunks.
 - **Partial Failure**: If some chunks succeed and others fail, returns partial text with an error
 - **Bounded Queue**: Both HTTP workflows use the original capacity-two complete-chunk queue and one serial STT worker. Nonblocking submission marks a full/disconnected queue's rejected chunk as Failed; later chunks may still be accepted. Finalization reports these failures with partial text. It does not wait for queue space, expand capacity or introduce another queue.

@@ -169,11 +169,6 @@ impl ChunkState {
     }
 }
 
-struct ChunkEntry {
-    index: usize,
-    state: ChunkState,
-}
-
 struct WorkerMsg {
     index: usize,
     chunk: WavChunk,
@@ -386,11 +381,11 @@ impl Drop for SessionOrchestrator {
 }
 
 struct HttpSession {
-    chunk_entries: Vec<ChunkEntry>,
+    // Append one state per chunk, including rejected submissions, so worker indices stay valid.
+    chunk_states: Vec<ChunkState>,
     chunk_tx: mpsc::SyncSender<WorkerMsg>,
     result_rx: mpsc::Receiver<WorkerEvent>,
     worker: thread::JoinHandle<()>,
-    next_index: usize,
     cancelled: CancellationToken,
     config: OrchestratorConfig,
     input_failure: Option<String>,
@@ -409,11 +404,10 @@ impl HttpSession {
             worker_loop(chunk_rx, result_tx, transcriber, worker_cancelled);
         });
         Self {
-            chunk_entries: Vec::new(),
+            chunk_states: Vec::new(),
             chunk_tx,
             result_rx,
             worker,
-            next_index: 0,
             cancelled,
             config,
             input_failure: None,
@@ -421,11 +415,9 @@ impl HttpSession {
     }
 
     fn on_chunk_ready(&mut self, session_id: SessionId, chunk: WavChunk) {
-        let session = self;
-        let index = session.next_index;
-        session.next_index += 1;
+        let index = self.chunk_states.len();
 
-        let state = if let Err(e) = session.chunk_tx.try_send(WorkerMsg { index, chunk }) {
+        let state = if let Err(e) = self.chunk_tx.try_send(WorkerMsg { index, chunk }) {
             let message = match e {
                 mpsc::TrySendError::Full(_) => "worker queue full",
                 mpsc::TrySendError::Disconnected(_) => "worker channel closed",
@@ -441,10 +433,10 @@ impl HttpSession {
             info!(index = index, "Chunk enqueued for background transcription");
             ChunkState::Flushed
         };
-        session.chunk_entries.push(ChunkEntry { index, state });
+        self.chunk_states.push(state);
 
-        while let Ok(event) = session.result_rx.try_recv() {
-            apply_worker_event(&mut session.chunk_entries, event);
+        while let Ok(event) = self.result_rx.try_recv() {
+            apply_worker_event(&mut self.chunk_states, event);
         }
     }
 
@@ -455,7 +447,7 @@ impl HttpSession {
         // covers the entire shutdown rather than starting after a blocking send.
         drop(session.chunk_tx);
 
-        let mut chunk_entries = session.chunk_entries;
+        let mut chunk_states = session.chunk_states;
         let result_rx = session.result_rx;
         let worker = session.worker;
         let deadline = Instant::now() + session.config.convergence_timeout;
@@ -465,7 +457,7 @@ impl HttpSession {
 
         loop {
             // Every complete chunk, including the recorder tail, is registered at intake.
-            if chunk_entries.iter().all(|entry| entry.state.is_terminal()) {
+            if chunk_states.iter().all(ChunkState::is_terminal) {
                 break;
             }
             if session.cancelled.is_cancelled() {
@@ -476,7 +468,7 @@ impl HttpSession {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = remaining.min(CANCELLATION_POLL_INTERVAL);
             match result_rx.recv_timeout(wait) {
-                Ok(event) => apply_worker_event(&mut chunk_entries, event),
+                Ok(event) => apply_worker_event(&mut chunk_states, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if session.cancelled.is_cancelled() {
                         cancelled = true;
@@ -487,17 +479,17 @@ impl HttpSession {
                     }
                     timed_out = true;
                     session.cancelled.cancel();
-                    pending_count = chunk_entries
+                    pending_count = chunk_states
                         .iter()
-                        .filter(|entry| !entry.state.is_terminal())
+                        .filter(|state| !state.is_terminal())
                         .count();
                     warn!(
                         pending_count = pending_count,
                         "Convergence timeout; marking pending chunks as Failed(Timeout)"
                     );
-                    for entry in &mut chunk_entries {
-                        if !entry.state.is_terminal() {
-                            entry.state = ChunkState::Failed(TranscribeError::Timeout);
+                    for state in &mut chunk_states {
+                        if !state.is_terminal() {
+                            *state = ChunkState::Failed(TranscribeError::Timeout);
                         }
                     }
                     break;
@@ -505,9 +497,9 @@ impl HttpSession {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let error =
                         TranscribeError::Network("worker result channel closed".to_string());
-                    for entry in &mut chunk_entries {
-                        if !entry.state.is_terminal() {
-                            entry.state = ChunkState::Failed(error.clone());
+                    for state in &mut chunk_states {
+                        if !state.is_terminal() {
+                            *state = ChunkState::Failed(error.clone());
                         }
                     }
                     break;
@@ -519,17 +511,18 @@ impl HttpSession {
             let _ = worker.join();
         } else {
             // Drop the handle without joining — the worker may still be mid-request.
-            // It only owns the result sender, so it cannot retain or mutate `chunk_entries`.
+            // It only owns the result sender, so it cannot retain or mutate `chunk_states`.
             drop(worker);
         }
 
         if cancelled {
-            let errors = chunk_entries
+            let errors = chunk_states
                 .iter()
-                .filter(|entry| !entry.state.is_terminal())
-                .map(|entry| {
+                .enumerate()
+                .filter(|(_, state)| !state.is_terminal())
+                .map(|(index, _)| {
                     (
-                        entry.index,
+                        index,
                         TranscribeError::Network("session cancelled".to_string()),
                     )
                 })
@@ -541,7 +534,7 @@ impl HttpSession {
         }
 
         if timed_out {
-            let texts = collect_transcribed_texts(&chunk_entries);
+            let texts = collect_transcribed_texts(&chunk_states);
             return Err(SessionError::ConvergenceTimeout {
                 pending_count,
                 partial_text: merge_texts(&texts, session.config.language.clone()),
@@ -552,15 +545,15 @@ impl HttpSession {
             return Err(SessionError::InputFailure {
                 error,
                 partial_text: merge_texts(
-                    &collect_transcribed_texts(&chunk_entries),
+                    &collect_transcribed_texts(&chunk_states),
                     session.config.language,
                 ),
             });
         }
-        if chunk_entries.is_empty() {
+        if chunk_states.is_empty() {
             return Err(SessionError::NoChunks);
         }
-        collect_results(&chunk_entries, session.config.language.clone())
+        collect_results(&chunk_states, session.config.language.clone())
     }
 }
 
@@ -602,12 +595,12 @@ fn transcribe_chunk(
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-fn apply_worker_event(chunk_entries: &mut [ChunkEntry], event: WorkerEvent) {
+fn apply_worker_event(chunk_states: &mut [ChunkState], event: WorkerEvent) {
     match event {
         WorkerEvent::UploadStarted { index } => {
-            if let Some(entry) = chunk_entries.iter_mut().find(|entry| entry.index == index) {
-                if matches!(entry.state, ChunkState::Flushed) {
-                    entry.state = ChunkState::Uploading;
+            if let Some(state) = chunk_states.get_mut(index) {
+                if matches!(state, ChunkState::Flushed) {
+                    *state = ChunkState::Uploading;
                 } else {
                     debug!(
                         index,
@@ -617,14 +610,14 @@ fn apply_worker_event(chunk_entries: &mut [ChunkEntry], event: WorkerEvent) {
             }
         }
         WorkerEvent::Completed { index, result } => {
-            if let Some(entry) = chunk_entries.iter_mut().find(|entry| entry.index == index) {
+            if let Some(state) = chunk_states.get_mut(index) {
                 // A timeout is terminal: late completion must not rewrite the
                 // snapshot that finalization reports to the caller.
-                if entry.state.is_terminal() {
+                if state.is_terminal() {
                     debug!(index, "Ignoring late result for terminal chunk");
                     return;
                 }
-                entry.state = match result {
+                *state = match result {
                     Ok(text) => {
                         info!(index, "Chunk transcribed successfully");
                         ChunkState::Transcribed(text)
@@ -639,13 +632,11 @@ fn apply_worker_event(chunk_entries: &mut [ChunkEntry], event: WorkerEvent) {
     }
 }
 
-fn collect_transcribed_texts(chunk_entries: &[ChunkEntry]) -> Vec<String> {
-    let mut ordered: Vec<&ChunkEntry> = chunk_entries.iter().collect();
-    ordered.sort_by_key(|e| e.index);
-    ordered
+fn collect_transcribed_texts(chunk_states: &[ChunkState]) -> Vec<String> {
+    chunk_states
         .iter()
-        .filter_map(|e| {
-            if let ChunkState::Transcribed(t) = &e.state {
+        .filter_map(|state| {
+            if let ChunkState::Transcribed(t) = state {
                 Some(t.clone())
             } else {
                 None
@@ -655,23 +646,20 @@ fn collect_transcribed_texts(chunk_entries: &[ChunkEntry]) -> Vec<String> {
 }
 
 fn collect_results(
-    chunk_entries: &[ChunkEntry],
+    chunk_states: &[ChunkState],
     language: Option<String>,
 ) -> Result<String, SessionError> {
-    let mut ordered: Vec<&ChunkEntry> = chunk_entries.iter().collect();
-    ordered.sort_by_key(|e| e.index);
-
     let mut texts: Vec<String> = Vec::new();
     let mut errors: Vec<(usize, TranscribeError)> = Vec::new();
 
-    for entry in ordered {
-        match &entry.state {
+    for (index, state) in chunk_states.iter().enumerate() {
+        match state {
             ChunkState::Transcribed(t) => texts.push(t.clone()),
-            ChunkState::Failed(e) => errors.push((entry.index, e.clone())),
+            ChunkState::Failed(e) => errors.push((index, e.clone())),
             _ => {
                 // Should not happen after convergence completes.
                 errors.push((
-                    entry.index,
+                    index,
                     TranscribeError::Network("chunk did not reach terminal state".to_string()),
                 ));
             }
@@ -909,26 +897,17 @@ mod tests {
 
     #[test]
     fn multi_chunk_results_remain_index_ordered() {
-        let mut chunk_entries = vec![
-            ChunkEntry {
-                index: 0,
-                state: ChunkState::Flushed,
-            },
-            ChunkEntry {
-                index: 1,
-                state: ChunkState::Flushed,
-            },
-        ];
+        let mut chunk_states = [ChunkState::Flushed, ChunkState::Flushed];
 
         apply_worker_event(
-            &mut chunk_entries,
+            &mut chunk_states,
             WorkerEvent::Completed {
                 index: 1,
                 result: Ok("second".to_string()),
             },
         );
         apply_worker_event(
-            &mut chunk_entries,
+            &mut chunk_states,
             WorkerEvent::Completed {
                 index: 0,
                 result: Ok("first".to_string()),
@@ -936,7 +915,7 @@ mod tests {
         );
 
         assert_eq!(
-            collect_results(&chunk_entries, Some("en".into())).unwrap(),
+            collect_results(&chunk_states, Some("en".into())).unwrap(),
             "first second"
         );
     }
@@ -1094,14 +1073,11 @@ mod tests {
 
     #[test]
     fn test_timed_out_chunk_cannot_be_overwritten_by_late_worker_result() {
-        let mut chunk_entries = vec![ChunkEntry {
-            index: 0,
-            state: ChunkState::Failed(TranscribeError::Timeout),
-        }];
+        let mut chunk_states = [ChunkState::Failed(TranscribeError::Timeout)];
 
-        apply_worker_event(&mut chunk_entries, WorkerEvent::UploadStarted { index: 0 });
+        apply_worker_event(&mut chunk_states, WorkerEvent::UploadStarted { index: 0 });
         apply_worker_event(
-            &mut chunk_entries,
+            &mut chunk_states,
             WorkerEvent::Completed {
                 index: 0,
                 result: Ok("late result".to_string()),
@@ -1109,7 +1085,7 @@ mod tests {
         );
 
         assert!(matches!(
-            chunk_entries[0].state,
+            chunk_states[0],
             ChunkState::Failed(TranscribeError::Timeout)
         ));
     }
@@ -1137,6 +1113,10 @@ mod tests {
         drop(release);
         submitter.join().unwrap();
         submission.expect("enqueueing blocked on a full worker queue");
+
+        // Once the worker dequeues another chunk, a later success must preserve the failed slot.
+        calls.recv_timeout(Duration::from_secs(5)).unwrap();
+        orch.on_chunk_ready(SessionId(1), test_chunk());
         // The listener turns recording_error into an automatic stop request.
         assert_eq!(orch.recording_error(SessionId(1)), None);
         match orch.finish_session(SessionId(1)) {
@@ -1147,7 +1127,7 @@ mod tests {
                 assert_eq!(errors.len(), 1);
                 assert!(matches!(&errors[0], (3, TranscribeError::Network(message))
                     if message == "worker queue full"));
-                assert_eq!(partial_text, "released released released");
+                assert_eq!(partial_text, "released released released released");
             }
             other => panic!("Expected queue failures with partial text, got {other:?}"),
         }
