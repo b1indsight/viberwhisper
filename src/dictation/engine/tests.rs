@@ -65,11 +65,23 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
         let server = tokio::spawn(async move {
             let mut socket = accept(&listener).await;
             let session = expect_event(&mut socket, "session.update").await;
-            assert_eq!(session["session"]["instructions"], "");
+            assert_eq!(
+                session["session"]["instructions"],
+                candidate.unwrap_or(NORMAL)
+            );
             send_json(&mut socket, json!({"type":"session.updated"})).await;
             for (index, (length, instructions)) in requests.into_iter().enumerate() {
                 let audio = format!("audio-{index}");
-                let declared = declare_prefix(&mut socket, &format!("prefix-{audio}")).await;
+                let declared = super::super::test_support::declare_text(
+                    &mut socket,
+                    &format!("prefix-{audio}"),
+                )
+                .await;
+                let early = super::super::test_support::declare_text(
+                    &mut socket,
+                    &format!("history-prefix-{audio}"),
+                )
+                .await;
                 assert!(
                     declared["item"]["content"][0]["text"]
                         .as_str()
@@ -83,6 +95,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 let history = request["response"]["input"][1]["content"][0]["text"]
                     .as_str()
                     .unwrap();
+                assert_eq!(early["item"]["content"][0]["text"], history);
                 if length < 24_000 {
                     assert_eq!(history, "暂无历史参考资料。", "source samples: {length}");
                 } else {

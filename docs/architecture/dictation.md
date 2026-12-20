@@ -93,8 +93,8 @@ is sent verbatim for every duration. The old `short_prompt` key is parsed as `le
 only for retirement, never serialized or used as instructions; a non-null legacy value requires
 preparation before direct recognition. Preparation replaces old full strings, empty strings, nulls
 and component overrides with the example's saved components.
-Session instructions are empty; each response carries its complete selected instructions, so a
-short segment cannot inherit normal examples from session setup. Ordinary prompt-lab reports record
+The session supplies normal instructions for speculative prefill. Each response overrides
+them with its complete duration-selected instructions, excluding normal examples on short segments. Ordinary prompt-lab reports record
 both actual combinations and their selection policy. The report's `stt.short_prompt` remains a
 separate interface from the retired configuration field. Production confirmation stays in private memory.
 Lab first saves and prepares an isolated configuration, then writes and reloads any literal
@@ -117,8 +117,9 @@ and resamples to 24 kHz. The service receives PCM. Inference and network I/O run
 the UI thread.
 
 1. **Buffer locally.** Each segment needs its own speech evidence. A complete audible
-   50 ms window and a positive VAD frame wholly within this segment allow the desktop
-   worker to open or reuse a socket, declare the prefix and send the buffered samples once.
+   50 ms window and a positive VAD frame wholly within this segment are required.
+   The desktop worker buffers until one second or segment end, whichever comes first,
+   so it can apply the history visibility rule before declaring text and sending audio.
 2. **Stream through pauses.** Subsequent samples append in order. The client owns all
    boundaries (`turn_detection` is null). A [pause cut](audio.md#desktop-pause-boundaries)
    requires 48,000 source samples and 800 ms of quiet after speech. The hard limit is
@@ -143,11 +144,14 @@ speech evidence before uploading a segment.
 
 The service must accept `max_output_tokens=4096`, text item creation/acknowledgement, text delta/done
 events, cancellation and item deletion. Before the first audio append of every segment, the client
-creates a user text item containing configured vocabulary. It validates the returned content and
-server-assigned ID, waiting for matching `conversation.item.added` / `conversation.item.done`
+creates two user text items in model order, configured vocabulary then a history snapshot.
+For each item it validates the returned content and distinct server-assigned ID, waiting for matching `conversation.item.added` / `conversation.item.done`
 (or a completed `conversation.item.created`). Session configuration is acknowledged at setup;
 task instructions are supplied separately with every response.
 The vocabulary bytes remain frozen for the recording, including its later segments.
+The worker refreshes history at finalization so expired entries cannot enter the final input.
+With unchanged history and normal instructions, a server can reuse the entire text prefix
+and process audio during upload. Changed history or short instructions may invalidate prefill.
 
 After commit, `response.create` uses explicit `input` in this order: accepted vocabulary item
 reference, inline dynamic-context text, committed audio item reference. It retains
@@ -168,7 +172,7 @@ The joint business snapshot stays within four contexts / 6000 characters, reserv
 vocabulary before trimming runtime content. Empty dynamic-only topics cannot evict accepted terms.
 
 `response.done` must be completed and match the final text before delivery/learning. Validated text
-is retained before deleting both audio and vocabulary items and awaiting their deletion events.
+is retained before deleting audio, history and vocabulary in that order, awaiting each deletion.
 In live dictation a failed cleanup retires the connection. A validated result remains
 confirmable. Invalid results still count as failed segments. A silent tail can finish locally
 after a disconnect, and subsequent speech opens a fresh socket without replaying prior segments.

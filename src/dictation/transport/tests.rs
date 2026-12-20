@@ -35,10 +35,19 @@ async fn recording_declares_prefix_before_audio_and_orders_final_input() {
         for kind in ["conversation.item.added", "conversation.item.done"] {
             send_json(&mut socket, json!({"type":kind,"item":item})).await;
         }
+        let history = crate::dictation::test_support::declare_text(&mut socket, "history").await;
         expect_event(&mut socket, "input_audio_buffer.append").await;
         commit_audio(&mut socket, "audio").await;
         let request = expect_event(&mut socket, "response.create").await;
         assert_eq!(request["response"]["conversation"], "none");
+        assert_eq!(
+            session["session"]["instructions"],
+            request["response"]["instructions"]
+        );
+        assert_eq!(
+            history["item"]["content"],
+            request["response"]["input"][1]["content"]
+        );
         assert_eq!(request["response"]["input"].as_array().unwrap().len(), 3);
         assert_eq!(
             request["response"]["input"][0],
@@ -62,6 +71,7 @@ async fn recording_declares_prefix_before_audio_and_orders_final_input() {
         )
         .await;
         delete_audio(&mut socket, "audio").await;
+        delete_audio(&mut socket, "history").await;
         delete_audio(&mut socket, "prefix").await;
     });
     let client = tokio::task::spawn_blocking(move || {
@@ -205,7 +215,7 @@ async fn cancellation_between_create_and_ack_still_cancels_the_correct_response(
     let mut connection = Connection::connect(&settings, None).await.unwrap();
     let memory = crate::dictation::memory::Memory::frozen(Default::default());
     let input = memory.prompt_input(&memory.stable_prefix(), 0);
-    connection.begin(&input.stable, "cancelled").await.unwrap();
+    connection.begin(&input, "cancelled").await.unwrap();
     tokio::select! {
         result = connection.finish(&input, "cancelled", 0) => panic!("unexpected completion {result:?}"),
         _ = waiting => {}
@@ -245,7 +255,7 @@ async fn live_realtime_structured_multiturn() {
     let input = memory.prompt_input(&memory.stable_prefix(), 0);
     for round in 0..2 {
         let correlation = format!("live-{round}");
-        connection.begin(&input.stable, &correlation).await.unwrap();
+        connection.begin(&input, &correlation).await.unwrap();
         connection.append(&pcm).await.unwrap();
         let result = connection
             .finish(&input, &correlation, pcm.len())

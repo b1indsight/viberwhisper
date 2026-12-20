@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     config::DictationConfig,
     feedback::{PendingFeedback, Transcript, now, recording_id},
-    memory::Memory,
+    memory::{Memory, PromptInput},
     progress::Progress,
     transport::{Connection, SegmentOutcome},
 };
@@ -489,6 +489,8 @@ impl Recording<'_> {
                 if let Some(socket) = connection.as_mut().filter(|c| c.has_segment()) {
                     socket.append(slice).await?;
                 } else if reason.is_none()
+                    // History must never be declared for a sub-second utterance.
+                    && self.segment.len() >= PromptInput::HISTORY_MIN_SAMPLES
                     && self.segmenter.open_segment_has_speech()
                     && crate::audio::has_full_audible_window(&self.segment, 24_000)
                 {
@@ -513,6 +515,24 @@ impl Recording<'_> {
         Ok(())
     }
 
+    fn segment_input(&mut self, memory: &Memory) -> (PromptInput, u64) {
+        #[cfg(any(test, feature = "dev-tools"))]
+        let at = self
+            .evaluation
+            .as_ref()
+            .map(|(at, _)| *at)
+            .unwrap_or_else(now);
+        #[cfg(not(any(test, feature = "dev-tools")))]
+        let at = now();
+        let prefix = self.stable.get_or_insert_with(|| memory.stable_prefix());
+        (
+            memory
+                .prompt_input(prefix, at)
+                .for_segment(self.segment.len()),
+            at,
+        )
+    }
+
     /// A missing or stale connection can be replaced before the first append.
     /// Once any audio has been sent we must never replay an ambiguous upload.
     async fn begin_segment(
@@ -520,10 +540,10 @@ impl Recording<'_> {
         connection: &mut Option<Connection>,
         memory: &Memory,
     ) -> Result<()> {
-        let prefix = self.stable.get_or_insert_with(|| memory.stable_prefix());
+        let (input, _) = self.segment_input(memory);
         let id = format!("{}-{}", self.id, self.index);
         if let Some(socket) = connection {
-            match socket.begin(prefix, &id).await {
+            match socket.begin(&input, &id).await {
                 Ok(()) => return socket.append(&self.segment).await,
                 Err(error) if self.live.is_some() => {
                     tracing::warn!(%error, "Realtime prefix setup failed before upload; reconnecting");
@@ -533,7 +553,7 @@ impl Recording<'_> {
         }
         let (settings, key) = self.live.expect("offline recognition starts connected");
         let socket = connection.insert(Connection::connect(settings, key).await?);
-        socket.begin(prefix, &id).await?;
+        socket.begin(&input, &id).await?;
         socket.append(&self.segment).await
     }
 
@@ -581,20 +601,7 @@ impl Recording<'_> {
                 .append(&vec![0; 2400 - self.segment.len()])
                 .await?;
         }
-        #[cfg(any(test, feature = "dev-tools"))]
-        let at = self
-            .evaluation
-            .as_ref()
-            .map(|(at, _)| *at)
-            .unwrap_or_else(now);
-        #[cfg(not(any(test, feature = "dev-tools")))]
-        let at = now();
-        let input = memory
-            .prompt_input(
-                self.stable.as_ref().expect("uploaded audio has a prefix"),
-                at,
-            )
-            .for_segment(source_samples);
+        let (input, at) = self.segment_input(memory);
         let correlation = format!("{}-{}", self.id, self.index);
         let outcome = if let Some((progress, language)) = &self.progress {
             let prefix = self.text(language.clone());

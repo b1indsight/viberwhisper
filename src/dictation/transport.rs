@@ -18,17 +18,17 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-use super::{
-    config::DictationConfig,
-    memory::{PromptInput, StablePrefix},
-    result::DictationResult,
-};
+use super::{config::DictationConfig, memory::PromptInput, result::DictationResult};
 
 struct Segment {
     correlation: String,
-    prefix_text: String,
-    prefix: PrefixState,
+    prefix: Vec<TextItem>,
     audio: AudioState,
+}
+
+struct TextItem {
+    text: String,
+    state: PrefixState,
 }
 
 enum PrefixState {
@@ -150,7 +150,7 @@ impl Connection {
             connection.wait_type("session.created").await?;
             connection.send(json!({"type":"session.update", "session":{
                 "type":"realtime", "model":settings.model, "output_modalities":["text"],
-                "instructions":"", "max_output_tokens":4096,
+                "instructions":connection.instructions, "max_output_tokens":4096,
                 "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":null}}
             }})).await?;
             connection.wait_type("session.updated").await?;
@@ -318,25 +318,34 @@ impl Connection {
     }
 
     /// Declare the exact model prefix before uploading any part of this segment.
-    pub async fn begin(&mut self, stable: &StablePrefix, correlation: &str) -> Result<()> {
+    pub async fn begin(&mut self, input: &PromptInput, correlation: &str) -> Result<()> {
         self.idle_deadline = None;
         ensure!(
             self.segment.is_none(),
             "previous Realtime segment has not been cleaned up"
         );
-        let text = stable.reference_text();
         self.segment = Some(Segment {
             correlation: correlation.to_owned(),
-            prefix_text: text.clone(),
-            prefix: PrefixState::Pending { added_id: None },
+            prefix: Vec::with_capacity(2),
             audio: AudioState::Recording,
         });
         timeout(Duration::from_secs(10), async {
-            self.send(json!({"type":"conversation.item.create", "item":{
-                "type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]
-            }}))
-            .await?;
-            self.confirm_prefix().await
+            // Declare in model order. Cancellation must only drain items already sent.
+            for text in [
+                input.stable.reference_text(),
+                input.dynamic.reference_text(),
+            ] {
+                let event = json!({"type":"conversation.item.create", "item":{
+                    "type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]
+                }});
+                self.segment.as_mut().unwrap().prefix.push(TextItem {
+                    text,
+                    state: PrefixState::Pending { added_id: None },
+                });
+                self.send(event).await?;
+                self.confirm_prefix().await?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .context("Realtime prefix declaration timeout")?
@@ -346,7 +355,10 @@ impl Connection {
     /// The created event supports providers using the earlier single-ack protocol.
     async fn confirm_prefix(&mut self) -> Result<()> {
         while matches!(
-            self.segment.as_ref().map(|s| &s.prefix),
+            self.segment
+                .as_ref()
+                .and_then(|s| s.prefix.last())
+                .map(|i| &i.state),
             Some(PrefixState::Pending { .. })
         ) {
             let event = self.receive().await?;
@@ -362,11 +374,12 @@ impl Connection {
                 continue;
             }
             let segment = self.segment.as_mut().unwrap();
+            let (current, previous) = segment.prefix.split_last_mut().unwrap();
             ensure!(
                 item["type"] == "message"
                     && item["content"].as_array().is_some_and(|c| c.len() == 1)
                     && item["content"][0]["type"] == "input_text"
-                    && item["content"][0]["text"] == segment.prefix_text,
+                    && item["content"][0]["text"] == current.text,
                 "Realtime prefix acknowledgement differs from declared content"
             );
             let id = item["id"]
@@ -374,7 +387,13 @@ impl Connection {
                 .filter(|id| !id.is_empty())
                 .context("missing Realtime prefix item id")?
                 .to_owned();
-            let PrefixState::Pending { added_id } = &mut segment.prefix else {
+            ensure!(
+                !previous
+                    .iter()
+                    .any(|item| matches!(&item.state, PrefixState::Ready(other) if other == &id)),
+                "duplicate Realtime text item id"
+            );
+            let PrefixState::Pending { added_id } = &mut current.state else {
                 unreachable!()
             };
             if kind == "conversation.item.added" {
@@ -390,7 +409,7 @@ impl Connection {
                         || (kind == "conversation.item.created" && added_id.is_none()),
                     "unexpected Realtime prefix completion"
                 );
-                segment.prefix = PrefixState::Ready(id);
+                current.state = PrefixState::Ready(id);
             }
         }
         Ok(())
@@ -398,10 +417,11 @@ impl Connection {
 
     pub async fn append(&mut self, pcm: &[i16]) -> Result<()> {
         ensure!(
-            self.segment
-                .as_ref()
-                .is_some_and(|s| matches!(s.prefix, PrefixState::Ready(_))
-                    && matches!(s.audio, AudioState::Recording)),
+            self.segment.as_ref().is_some_and(|s| s.prefix.len() == 2
+                && s.prefix
+                    .iter()
+                    .all(|i| matches!(i.state, PrefixState::Ready(_)))
+                && matches!(s.audio, AudioState::Recording)),
             "Realtime audio requires an acknowledged prefix"
         );
         for frame in pcm.chunks(4800) {
@@ -482,7 +502,7 @@ impl Connection {
         .context("Realtime cancellation timeout")?
     }
 
-    /// Delete this segment's audio and text, retaining ownership until both are acknowledged.
+    /// Delete audio, history and vocabulary in reverse order, awaiting each acknowledgement.
     /// Callers retain validated text before awaiting this fallible cleanup.
     pub async fn delete_segment(&mut self) -> Result<()> {
         timeout(Duration::from_secs(10), async {
@@ -490,7 +510,10 @@ impl Connection {
                 return Ok(());
             };
             ensure!(
-                !matches!(segment.prefix, PrefixState::Pending { .. }),
+                !segment
+                    .prefix
+                    .iter()
+                    .any(|i| matches!(i.state, PrefixState::Pending { .. })),
                 "cannot clean up an unacknowledged Realtime prefix"
             );
             ensure!(
@@ -507,13 +530,16 @@ impl Connection {
                 self.delete_item(&id, pending).await?;
                 self.segment.as_mut().unwrap().audio = AudioState::Deleted;
             }
-            let (id, pending) = match &self.segment.as_ref().unwrap().prefix {
-                PrefixState::Ready(id) => (id.clone(), false),
-                PrefixState::Deleting(id) => (id.clone(), true),
-                PrefixState::Pending { .. } => unreachable!(),
-            };
-            self.segment.as_mut().unwrap().prefix = PrefixState::Deleting(id.clone());
-            self.delete_item(&id, pending).await?;
+            while let Some(item) = self.segment.as_mut().unwrap().prefix.last_mut() {
+                let (id, pending) = match &item.state {
+                    PrefixState::Ready(id) => (id.clone(), false),
+                    PrefixState::Deleting(id) => (id.clone(), true),
+                    PrefixState::Pending { .. } => unreachable!(),
+                };
+                item.state = PrefixState::Deleting(id.clone());
+                self.delete_item(&id, pending).await?;
+                self.segment.as_mut().unwrap().prefix.pop();
+            }
             self.segment = None;
             Ok::<_, anyhow::Error>(())
         })
@@ -585,10 +611,13 @@ impl Connection {
             .context("no declared Realtime segment")?;
         ensure!(
             segment.correlation == correlation
-                && segment.prefix_text == input.stable.reference_text(),
+                && segment.prefix.len() == 2
+                && segment.prefix[0].text == input.stable.reference_text(),
             "Realtime response does not match the declared segment prefix"
         );
-        let PrefixState::Ready(prefix_id) = &segment.prefix else {
+        let (PrefixState::Ready(prefix_id), PrefixState::Ready(_)) =
+            (&segment.prefix[0].state, &segment.prefix[1].state)
+        else {
             bail!("Realtime prefix has not been acknowledged");
         };
         let prefix_id = prefix_id.clone();
@@ -607,7 +636,8 @@ impl Connection {
         self.segment.as_mut().unwrap().audio = AudioState::Committed(audio_id.clone());
         self.response_pending = Some(correlation.to_owned());
         // Use captured 24 kHz source duration, excluding protocol silence padding.
-        // Session instructions stay empty so normal examples cannot leak into short requests.
+        // Explicit instructions override the speculative session default on short audio.
+        // Keep history inline so expiry during capture can override the early snapshot.
         let instructions = if source_samples < 48_000 {
             self.short_instructions
                 .as_ref()
