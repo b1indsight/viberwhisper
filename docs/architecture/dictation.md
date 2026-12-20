@@ -68,20 +68,15 @@ including an empty-result example. Missing or empty independent examples produce
 and short instructions; example-like text in other components is left alone.
 Both final combinations retain the 4096-Unicode-character limit, including separators.
 
-The bundled default distributes the rules across seven components and separates the examples.
-`task` protects short words, unfinished fragments and meaningful repetition; `cleanup` restricts
-self-correction to explicitly withdrawn values while preserving independent negation, operation
-objects and later clauses. `output_format` requests the complete text first, then context and
-memory_candidates in one JSON object; short topic labels and candidate limits must not shorten
-the body. Context selection and memory extraction remain in their respective fields, with
-the first eight proper-noun occurrences requested, including repeated mentions. `memory` names
-the eligible name categories, excludes generic categories and job titles, and requires candidates
-to occur in the completed text. The normal prompt retains seven representative examples:
-self-correction, independent negation, separate quantities, model suffixes, money units, quoted
-instructions and object replacement. The model example includes its complete name as a candidate;
-the other six have empty arrays. HTTP STT and complete LLM cleanup prompts are unchanged. The
-short branch omits all independent examples and appends no replacement, including an empty-result
-example. These instructions request the contract; runtime metadata checks still validate it.
+The bundled Realtime prompt keeps the JSON contract next to the input roles in `task`.
+The `language` component covers model names, suffixes and number formatting. The required
+`output_format` and `numbers` keys are empty so the fixed composition order preserves the
+tested wording without repeating instructions. The prompt asks for the full utterance,
+including instructions spoken after a model name, and distinguishes the letter o from zero.
+It retains the 64-character topic limit and the first eight proper-name occurrences, including
+repetitions. The separate `examples` component shows a time correction, a model name and a
+condition in one JSON response. Short segments omit that example and retain the JSON contract.
+Runtime validation still checks the returned metadata.
 
 `prompt()` and `short_prompt()` compose only saved components; a connection can precompute both
 combinations before selecting by segment. Each Realtime segment strictly shorter than two seconds
