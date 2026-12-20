@@ -144,7 +144,7 @@ jobs:
           set -euo pipefail
           mkdir -p target/release
           cp target/aarch64-apple-darwin/release/viberwhisper target/release/viberwhisper
-          CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release --format osx --features "${PACKAGE_FEATURES}"
+          CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release --bin viberwhisper --format osx --features "${PACKAGE_FEATURES}"
           lipo -create \
             target/aarch64-apple-darwin/release/viberwhisper \
             target/x86_64-apple-darwin/release/viberwhisper \
@@ -172,6 +172,7 @@ jobs:
           [[ " ${archs} " == *" x86_64 "* ]]
 
           plutil -lint "${plist}"
+          [[ "$(plutil -extract CFBundleExecutable raw -o - "${plist}")" == "viberwhisper" ]]
           [[ "$(plutil -extract CFBundleIdentifier raw -o - "${plist}")" == "com.b1indsight.viberwhisper" ]]
           [[ "$(plutil -extract CFBundleShortVersionString raw -o - "${plist}")" == "${{ needs.preflight.outputs.version }}" ]]
           [[ "$(plutil -extract LSUIElement raw -o - "${plist}")" == "true" ]]
