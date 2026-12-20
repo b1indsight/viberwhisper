@@ -82,11 +82,12 @@ Runtime validation still checks the returned metadata.
 combinations before selecting by segment. Each Realtime segment strictly shorter than two seconds
 selects the short combination; exactly two seconds and longer use normal instructions. Duration
 includes captured pauses and excludes protocol padding: at 24 kHz, 47,999 samples are short and
-48,000 are normal. Independently, segments below one second (24,000 source samples) omit all
+48,000 are normal. Independently, segments with less than one second of detected speech omit all
 runtime history topics, candidates, corrections and sentences, while retaining the configured
 vocabulary. The second user message remains the empty-history placeholder so the task's third
-message still refers to audio. Exactly one second permits eligible history; stored memory and learning
-are unchanged. No default content is loaded during selection.
+message still refers to audio. History becomes eligible at 24,000 cumulative source samples in
+VAD-positive frames wholly inside the segment. The count resets at each cut. Pauses, inference
+padding and protocol padding cannot unlock history. Stored memory and learning are unchanged. No default content is loaded during selection.
 Full text and components are mutually exclusive instruction sources. Both present is a conflict;
 both absent requires configuration preparation. Full text alone, including an explicit empty string,
 is sent verbatim for every duration. The old `short_prompt` key is parsed as `legacy_short_prompt`
@@ -118,7 +119,7 @@ the UI thread.
 
 1. **Buffer locally.** Each segment needs its own speech evidence. A complete audible
    50 ms window and a positive VAD frame wholly within this segment are required.
-   The desktop worker buffers until one second or segment end, whichever comes first,
+   The desktop worker buffers until one second of detected speech or segment end, whichever comes first,
    so it can apply the history visibility rule before declaring text and sending audio.
 2. **Stream through pauses.** Subsequent samples append in order. The client owns all
    boundaries (`turn_detection` is null). A [pause cut](audio.md#desktop-pause-boundaries)
@@ -156,8 +157,9 @@ and process audio during upload. Changed history or short instructions may inval
 After commit, `response.create` uses explicit `input` in this order: accepted vocabulary item
 reference, inline dynamic-context text, committed audio item reference. It retains
 `conversation=none`, correlation `metadata`, output settings and exactly the declared instructions.
-Below one second, the dynamic context is empty before request construction and trace capture;
-traces record the unpadded source sample count, and replay applies the same visibility policy.
+Below one second of detected speech, the dynamic context is empty before request construction
+and trace capture. Traces record both unpadded source samples and detected speech samples.
+Replay uses the speech count for history visibility.
 The prefix and runtime reference use natural-language topic and word lists.
 For desktop Realtime, the preview worker hashes the selected process, native window and
 nonempty title with a process-local random key. Only the hash crosses the worker boundary.

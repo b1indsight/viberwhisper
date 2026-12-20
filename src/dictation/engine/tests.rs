@@ -15,7 +15,7 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
     use crate::dictation::test_support::accept;
     const SHORT: &str = "saved instructions";
     const NORMAL: &str = "saved instructions\nnormal-only example";
-    // History switches at 1 s independently of examples at 2 s. Alternating durations
+    // History switches at 1 s of speech independently of examples at 2 s. Alternating durations
     // on one connection must neither leak suppressed history nor delete stored history.
     for candidate in [None, Some("  candidate {literal}\n"), Some("")] {
         let (listener, mut settings) = listen().await;
@@ -55,6 +55,8 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 (23_999, SHORT),
                 (24_000, SHORT),
                 (24_001, SHORT),
+                (30_000, SHORT), // 0.5 s of speech plus silence
+                (36_000, SHORT), // more than 1 s of speech
                 (47_999, SHORT),
                 (48_000, NORMAL),
                 (1200, SHORT),
@@ -100,7 +102,9 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                     .as_str()
                     .unwrap();
                 assert_eq!(early["item"]["content"][0]["text"], history);
-                if length < 24_000 {
+                // The fixture starts with one VAD-negative frame. The 30k
+                // sample case has extra silence; neither qualifies for history.
+                if length <= 24_001 || length == 30_000 {
                     assert_eq!(history, "暂无历史参考资料。", "source samples: {length}");
                 } else {
                     assert!(history.contains("HistorySentinel"));
@@ -124,8 +128,15 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
             .unwrap();
         let mut memory = seed.memory(100);
         for (index, (length, _)) in segments.into_iter().enumerate() {
-            let pcm: Vec<_> = voice.iter().copied().cycle().take(length).collect();
+            let mut pcm = voice[..length].to_vec();
+            if length == 30_000 {
+                pcm[12_000..].fill(0);
+            }
             let mut recording = Recording::for_evaluation(format!("sample:duration-{index}"), 100);
+            if length == 30_000 || length == 36_000 {
+                recording.segmenter = Segmenter::new(24_000, 720_000, Segmentation::PauseAware)
+                    .with_speech_duration();
+            }
             #[cfg(feature = "diagnostic-logs")]
             let (sample, read) = crate::training::fixture();
             #[cfg(feature = "diagnostic-logs")]

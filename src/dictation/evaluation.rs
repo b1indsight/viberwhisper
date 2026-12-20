@@ -80,8 +80,11 @@ impl MemorySeed {
 #[serde(deny_unknown_fields)]
 pub struct SegmentTrace {
     pub index: usize,
-    /// Captured 24 kHz sample count before protocol padding; controls history visibility.
+    /// Captured 24 kHz sample count before protocol padding.
     pub source_samples: usize,
+    /// Absent in legacy traces that gated history on total duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_samples: Option<usize>,
     pub input: Snapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_input: Option<super::memory::PromptInput>,
@@ -118,14 +121,16 @@ impl MemoryReplay {
                 previous.is_none_or(|index| trace.index > index),
                 "segment indices out of order"
             );
+            let speech_samples = trace.speech_samples.unwrap_or(trace.source_samples);
+            ensure!(
+                speech_samples <= trace.source_samples,
+                "speech exceeds segment duration"
+            );
             let input = trace.prompt_input.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("Realtime trace lacks the current prompt input; rerun evaluation")
             })?;
             ensure!(
-                *input
-                    == memory
-                        .prompt_input(&stable, at)
-                        .for_segment(trace.source_samples)
+                *input == memory.prompt_input(&stable, at).for_segment(speech_samples)
                     && trace.input == input.snapshot(),
                 "trace prompt input differs from replayed memory"
             );

@@ -181,9 +181,9 @@ impl PromptInput {
 
     pub(crate) const HISTORY_MIN_SAMPLES: usize = 24_000;
 
-    /// Omit runtime history below one second of captured 24 kHz PCM, not padded audio.
-    pub fn for_segment(mut self, source_samples: usize) -> Self {
-        if source_samples < Self::HISTORY_MIN_SAMPLES {
+    /// Omit runtime history below one second of VAD-positive 24 kHz PCM.
+    pub fn for_segment(mut self, speech_samples: usize) -> Self {
+        if speech_samples < Self::HISTORY_MIN_SAMPLES {
             self.dynamic.contexts.clear();
         }
         self

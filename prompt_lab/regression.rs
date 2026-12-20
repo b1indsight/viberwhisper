@@ -1638,6 +1638,7 @@ mod tests {
         let empty = viberwhisper::development::Snapshot { contexts: vec![] };
         let segments = vec![viberwhisper::development::SegmentTrace {
             source_samples: 24_000,
+            speech_samples: Some(24_000),
             prompt_input: Some(
                 serde_json::from_value(serde_json::json!({
                     "stable":{"contexts":[]}, "dynamic":{"contexts":[]}
@@ -1704,6 +1705,12 @@ mod tests {
         fs::write(&output, serde_json::to_vec(&value).unwrap()).unwrap();
         let error = EvaluationReport::read(&output).unwrap_err().to_string();
         assert!(error.contains("schema_version") && error.contains("rerun"));
+        let mut missing_duration = report.clone();
+        missing_duration.realtime.as_mut().unwrap().steps[0].segments[0].speech_samples = None;
+        assert!(missing_duration.validate_contract().is_err());
+        missing_duration.realtime.as_mut().unwrap().policy_version =
+            "realtime-context-memory-v6".into();
+        missing_duration.validate_contract().unwrap();
         let mut missing_input = report.clone();
         missing_input.realtime.as_mut().unwrap().steps[0].segments[0].prompt_input = None;
         assert!(missing_input.validate_contract().is_err());

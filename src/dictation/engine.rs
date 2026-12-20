@@ -16,7 +16,7 @@ use super::{
 use crate::{
     audio::{
         PcmResampler, WavChunk, contains_audible_window,
-        segment::{Segmentation, Segmenter},
+        segment::{Cut, Segmentation, Segmenter},
     },
     core::{config::SecretValue, orchestrator::SessionError},
     transcriber::TranscribeError,
@@ -392,7 +392,7 @@ impl Recording<'_> {
         Self {
             id: recording_id(""),
             resampler: None,
-            segmenter: Segmenter::new(24_000, limit, mode),
+            segmenter: Segmenter::new(24_000, limit, mode).with_speech_duration(),
             segment: Vec::new(),
             results: Vec::new(),
             segment_errors: Vec::new(),
@@ -464,7 +464,7 @@ impl Recording<'_> {
             self.push_pcm(connection, memory, &tail).await?;
         }
         if let Some(cut) = self.segmenter.finish() {
-            self.finish_segment(connection, memory, cut.speech).await?;
+            self.finish_segment(connection, memory, cut).await?;
             self.segment.clear();
             self.index += 1;
         }
@@ -479,35 +479,32 @@ impl Recording<'_> {
     ) -> Result<()> {
         let cuts = self.segmenter.push(pcm);
         let mut start = 0;
-        for (end, reason, speech) in cuts
-            .into_iter()
-            .map(|cut| (cut.offset, Some(cut.reason), cut.speech))
-            .chain(std::iter::once((pcm.len(), None, None)))
-        {
+        let open_speech = self.segmenter.open_speech_samples();
+        for cut in cuts.into_iter().map(Some).chain(std::iter::once(None)) {
+            let end = cut.map_or(pcm.len(), |cut| cut.offset);
             if start < end {
                 let slice = &pcm[start..end];
                 self.segment.extend_from_slice(slice);
                 if let Some(socket) = connection.as_mut().filter(|c| c.has_segment()) {
                     socket.append(slice).await?;
-                } else if reason.is_none()
+                } else if cut.is_none()
                     // History must never be declared for a sub-second utterance.
-                    && self.segment.len() >= PromptInput::HISTORY_MIN_SAMPLES
-                    && self.segmenter.open_segment_has_speech()
+                    && open_speech >= PromptInput::HISTORY_MIN_SAMPLES
                     && crate::audio::has_full_audible_window(&self.segment, 24_000)
                 {
                     // push() has already analyzed all cuts in this packet. Its open
                     // evidence applies only to the final slice, never an earlier cut.
-                    self.begin_segment(connection, memory).await?;
+                    self.begin_segment(connection, memory, open_speech).await?;
                 }
             }
-            if let Some(reason) = reason {
+            if let Some(cut) = cut {
                 tracing::debug!(
-                    ?reason,
+                    reason = ?cut.reason,
                     index = self.index,
                     samples = self.segment.len(),
                     "Closing Realtime recognition segment"
                 );
-                self.finish_segment(connection, memory, speech).await?;
+                self.finish_segment(connection, memory, cut).await?;
                 self.segment.clear();
                 self.index += 1;
             }
@@ -522,7 +519,7 @@ impl Recording<'_> {
             .map_or(Scene::Headless, |(progress, _)| progress.scene())
     }
 
-    fn segment_input(&mut self, memory: &Memory) -> (PromptInput, u64) {
+    fn segment_input(&mut self, memory: &Memory, speech_samples: usize) -> (PromptInput, u64) {
         #[cfg(any(test, feature = "dev-tools"))]
         let at = self
             .evaluation
@@ -534,7 +531,7 @@ impl Recording<'_> {
         let scene = self.scene();
         let prefix = self.stable.get_or_insert_with(|| memory.stable_prefix());
         let input = memory.scene_input(prefix, at, scene);
-        (input.for_segment(self.segment.len()), at)
+        (input.for_segment(speech_samples), at)
     }
 
     /// A missing or stale connection can be replaced before the first append.
@@ -543,8 +540,9 @@ impl Recording<'_> {
         &mut self,
         connection: &mut Option<Connection>,
         memory: &Memory,
+        speech_samples: usize,
     ) -> Result<()> {
-        let (input, _) = self.segment_input(memory);
+        let (input, _) = self.segment_input(memory, speech_samples);
         let id = format!("{}-{}", self.id, self.index);
         if let Some(socket) = connection {
             match socket.begin(&input, &id).await {
@@ -581,20 +579,21 @@ impl Recording<'_> {
         &mut self,
         socket: &mut Option<Connection>,
         memory: &mut Memory,
-        speech: Option<bool>,
+        cut: Cut,
     ) -> Result<()> {
         let source_samples = self.segment.len();
         if !socket.as_ref().is_some_and(Connection::has_segment) {
             // Tails, ambiguous boundaries and fixed cuts may need the final VAD
             // decision. Neither silence nor failed analysis permits an upload.
             let wav =
-                crate::audio::chunk::encode_i16_wav(&self.segment, 24_000)?.with_speech(speech);
+                crate::audio::chunk::encode_i16_wav(&self.segment, 24_000)?.with_speech(cut.speech);
             let voiced = crate::audio::contains_speech_for_dictation(&wav)
                 .map_err(|error| TranscribeError::Internal(error.to_string()))?;
             if !voiced {
                 return Ok(());
             }
-            self.begin_segment(socket, memory).await?;
+            self.begin_segment(socket, memory, cut.speech_samples)
+                .await?;
         }
         let connection = socket
             .as_mut()
@@ -604,7 +603,7 @@ impl Recording<'_> {
         if padding > 0 {
             connection.append(&vec![0; padding]).await?;
         }
-        let (input, at) = self.segment_input(memory);
+        let (input, at) = self.segment_input(memory, cut.speech_samples);
         let correlation = format!("{}-{}", self.id, self.index);
         let outcome = if let Some((progress, language)) = &self.progress {
             let prefix = self.text(language.clone());
@@ -662,6 +661,7 @@ impl Recording<'_> {
             traces.push(super::evaluation::SegmentTrace {
                 index: self.index,
                 source_samples,
+                speech_samples: Some(cut.speech_samples),
                 input: input.snapshot(),
                 prompt_input: Some(input),
                 output: result.raw.clone(),
