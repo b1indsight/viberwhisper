@@ -157,3 +157,5 @@ without creating a desktop event loop.
 ## Diagnostic training samples
 
 Desktop delivery starts one bounded archive worker per diagnostic session. Progress carries its sender to recognition and the finalization gate holds a clone for confirmation. The first nonempty confirmation of a complete preview seals the queue even if injection fails. Dropping all senders without confirmation discards staging. The worker orders submitted segments by index and publishes the WAV and both UTF-8 texts together by directory rename. Queue or storage failures discard the sample independently of delivery.
+
+On normal exit the listener cancels outstanding archives, closes their queues and joins the workers for staging cleanup. This can discard a confirmed sample still being assembled. Published directories remain untouched.
