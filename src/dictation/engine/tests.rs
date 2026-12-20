@@ -61,6 +61,8 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 (48_001, NORMAL),
             ]
         };
+        #[cfg(feature = "diagnostic-logs")]
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let requests = segments.clone();
         let server = tokio::spawn(async move {
             let mut socket = accept(&listener).await;
@@ -90,6 +92,8 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 );
                 let uploaded = commit_audio(&mut socket, &audio).await;
                 assert_eq!(uploaded.len() / 2, length.max(2400));
+                #[cfg(feature = "diagnostic-logs")]
+                sent.send(uploaded).unwrap();
                 let request = expect_event(&mut socket, "response.create").await;
                 assert_eq!(request["response"]["instructions"], instructions);
                 let history = request["response"]["input"][1]["content"][0]["text"]
@@ -122,6 +126,14 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
         for (index, (length, _)) in segments.into_iter().enumerate() {
             let pcm: Vec<_> = voice.iter().copied().cycle().take(length).collect();
             let mut recording = Recording::for_evaluation(format!("sample:duration-{index}"), 100);
+            #[cfg(feature = "diagnostic-logs")]
+            let (sample, read) = crate::training::fixture();
+            #[cfg(feature = "diagnostic-logs")]
+            {
+                let mut progress = Progress::new(|| {});
+                progress.sample = Some(sample.clone());
+                recording.progress = Some((progress, None));
+            }
             recording
                 .push(
                     &mut connection,
@@ -135,6 +147,18 @@ async fn segment_duration_selects_saved_instructions_across_recordings() {
                 .await
                 .unwrap();
             assert_eq!(recording.text(None), "测试");
+            #[cfg(feature = "diagnostic-logs")]
+            {
+                sample.confirm("测试", "校正");
+                let wav = read("测试", "校正");
+                let mut reader = hound::WavReader::new(wav.as_slice()).unwrap();
+                assert_eq!(reader.spec().sample_rate, 24000);
+                let bytes: Vec<_> = reader
+                    .samples::<i16>()
+                    .flat_map(|s| s.unwrap().to_le_bytes())
+                    .collect();
+                assert_eq!(bytes, received.recv().await.unwrap());
+            }
             let replayed = super::super::evaluation::Replay::new(&seed, 100)
                 .replay(&format!("duration-{index}"), 100, &recording.traces(), true)
                 .unwrap();

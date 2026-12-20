@@ -9,6 +9,8 @@ mod platform;
 mod postprocess;
 mod session;
 mod text;
+#[cfg(feature = "diagnostic-logs")]
+mod training;
 mod transcriber;
 mod ui;
 

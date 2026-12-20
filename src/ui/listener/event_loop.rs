@@ -706,6 +706,11 @@ impl ListenerApplication {
         } else {
             None
         };
+        #[cfg(feature = "diagnostic-logs")]
+        let progress = progress.map(|mut progress| {
+            progress.sample = crate::training::Sample::begin();
+            progress
+        });
         // Fail closed until the preview worker captures a destination. Headless
         // evaluation deliberately keeps its separate, time-based policy.
         let scene_progress = progress.clone().filter(|_| self.orchestrator.is_realtime());
@@ -745,6 +750,9 @@ impl ListenerApplication {
             }
             return SessionEvent::SessionStarted { session_id };
         }
+        let gate = FinalizationGate::new().with_scene(scene_progress);
+        #[cfg(feature = "diagnostic-logs")]
+        let gate = gate.with_sample(progress.as_ref().and_then(|p| p.sample.clone()));
         if let Some(progress) = progress {
             self.streaming_preview = Some(StreamingPreview {
                 session_id,
@@ -755,7 +763,7 @@ impl ListenerApplication {
         }
         let (stop, receiver) = mpsc::channel();
         let (commands, events) = mpsc::channel();
-        let gate = Arc::new(FinalizationGate::new().with_scene(scene_progress));
+        let gate = Arc::new(gate);
         self.finalization = Some(FinalizationTask {
             session_id,
             gate: gate.clone(),

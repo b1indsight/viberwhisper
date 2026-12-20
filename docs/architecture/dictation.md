@@ -385,3 +385,7 @@ prompt-lab use the shared `text::merge_texts` helper with `transcription.languag
 language codes add no separator, while other or unspecified languages add a space. Repeated
 speech is preserved. Realtime metadata records the language used for joining; it is not sent
 as a recognition-language constraint to the server.
+
+## Diagnostic training samples
+
+For diagnostic desktop sessions the engine hands the archive the same 24 kHz PCM slices sent for each valid segment, including any appended minimum-duration silence. Only validated commits contribute audio. Failed or cancelled sessions cannot publish a sample.

@@ -14,6 +14,14 @@ const STT_MAX_RETRIES: u32 = 1;
 
 pub trait Transcriber: Send + Sync {
     fn transcribe(&self, chunk: &WavChunk) -> Result<String, TranscribeError>;
+
+    fn transcribe_observed(
+        &self,
+        chunk: &WavChunk,
+        _submitted: &dyn Fn(WavChunk),
+    ) -> Result<String, TranscribeError> {
+        self.transcribe(chunk)
+    }
 }
 
 #[cfg(test)]
@@ -286,8 +294,16 @@ impl ApiTranscriber {
 }
 
 impl Transcriber for ApiTranscriber {
-    #[instrument(name = "api_stt", skip(self, chunk), fields(bytes = chunk.len()))]
     fn transcribe(&self, chunk: &WavChunk) -> Result<String, TranscribeError> {
+        self.transcribe_observed(chunk, &|_| {})
+    }
+
+    #[instrument(name = "api_stt", skip_all, fields(bytes = chunk.len()))]
+    fn transcribe_observed(
+        &self,
+        chunk: &WavChunk,
+        submitted: &dyn Fn(WavChunk),
+    ) -> Result<String, TranscribeError> {
         info!("Starting transcription");
         let Some(prepared) = prepare_for_transcription(chunk)
             .map_err(|error| TranscribeError::Internal(error.to_string()))?
@@ -295,6 +311,7 @@ impl Transcriber for ApiTranscriber {
             return Ok(String::new());
         };
         let text = self.upload_chunk_with_retry(&prepared)?;
+        submitted(prepared);
         info!(chars = text.chars().count(), "Transcription complete");
         Ok(text)
     }
@@ -474,12 +491,32 @@ mod tests {
         let quiet = encode_i16_wav(&samples, 16_000).unwrap();
         let source = quiet.shared_bytes();
         let (port, request) = spawn_request_sequence(&["200 OK"], r#"{"text":" ok "}"#);
-        assert_eq!(transcriber_for_port(port).transcribe(&quiet).unwrap(), "ok");
+        let transcriber = transcriber_for_port(port);
+        #[cfg(not(feature = "diagnostic-logs"))]
+        assert_eq!(transcriber.transcribe(&quiet).unwrap(), "ok");
+        #[cfg(feature = "diagnostic-logs")]
+        let (sample, read) = crate::training::fixture();
+        #[cfg(feature = "diagnostic-logs")]
+        {
+            let submit = |wav| sample.http(0, wav);
+            let silent = encode_i16_wav(&[0; 1600], 16000).unwrap();
+            assert_eq!(
+                transcriber.transcribe_observed(&silent, &submit).unwrap(),
+                ""
+            );
+            assert_eq!(
+                transcriber.transcribe_observed(&quiet, &submit).unwrap(),
+                "ok"
+            );
+            sample.confirm("ok", "edited");
+        }
         let request = request.recv_timeout(Duration::from_secs(2)).unwrap();
         let start = request.windows(4).position(|b| b == b"RIFF").unwrap();
         assert!(String::from_utf8_lossy(&request[..start]).contains("filename=\"audio.wav\""));
         let prepared = prepare_for_transcription(&quiet).unwrap().unwrap();
         let wav = &request[start..start + prepared.len()];
+        #[cfg(feature = "diagnostic-logs")]
+        assert_eq!(read("ok", "edited"), wav);
         assert_eq!(wav, prepared.bytes());
         let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
         let uploaded: Vec<_> = reader.samples::<i16>().map(Result::unwrap).collect();

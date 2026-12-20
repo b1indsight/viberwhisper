@@ -134,6 +134,8 @@ impl PendingPreview {
 
 /// Cancellation is also checked by the typer after its platform focus delay.
 pub(super) struct FinalizationGate {
+    #[cfg(feature = "diagnostic-logs")]
+    sample: Option<crate::training::Sample>,
     cancelled: AtomicBool,
     scene_progress: Option<crate::dictation::Progress>,
 }
@@ -141,9 +143,17 @@ pub(super) struct FinalizationGate {
 impl FinalizationGate {
     pub(super) fn new() -> Self {
         Self {
+            #[cfg(feature = "diagnostic-logs")]
+            sample: None,
             cancelled: AtomicBool::new(false),
             scene_progress: None,
         }
+    }
+
+    #[cfg(feature = "diagnostic-logs")]
+    pub(super) fn with_sample(mut self, sample: Option<crate::training::Sample>) -> Self {
+        self.sample = sample;
+        self
     }
 
     pub(super) fn with_scene(mut self, progress: Option<crate::dictation::Progress>) -> Self {
@@ -457,6 +467,13 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
                 self.selection_open = false;
                 if text.trim().is_empty() {
                     return Break(());
+                }
+                #[cfg(feature = "diagnostic-logs")]
+                if let Some(sample) = &self.gate.sample
+                    && let Some(original) = &self.transcription
+                    && original.warning.is_none()
+                {
+                    sample.confirm(&original.text, &text);
                 }
                 let result = match &self.target {
                     Ok(target) => confirm_delivery(
@@ -984,6 +1001,14 @@ mod tests {
         let history = HistoryStore::at(directory.path().join("history.jsonl"), 4096);
         let worker_history = history.clone();
         let (confirmation, mut feedback) = Confirmation::channel();
+        let gate = FinalizationGate::new();
+        #[cfg(feature = "diagnostic-logs")]
+        let (sample, read) = crate::training::fixture();
+        #[cfg(feature = "diagnostic-logs")]
+        let gate = {
+            sample.realtime(0, vec![1, 2]);
+            gate.with_sample(Some(sample))
+        };
         let (notify, events) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             wait_for_confirmation(
@@ -995,7 +1020,7 @@ mod tests {
                 },
                 &RetryingTyper(std::sync::Mutex::new(0), worker_history.clone()),
                 Some(&worker_history),
-                &FinalizationGate::new(),
+                &gate,
                 || Ok(Target(Cell::new(true))),
                 &|event| notify.send(event).is_ok(),
             );
@@ -1028,6 +1053,8 @@ mod tests {
             .unwrap();
         assert_eq!(feedback, "最终修改 🎙️\nViberWhisper");
         worker.join().unwrap();
+        #[cfg(feature = "diagnostic-logs")]
+        read("识别原稿", "首次修改");
         assert_eq!(
             history.load_recent().unwrap(),
             ["最终修改 🎙️\nViberWhisper", "首次修改"]

@@ -153,3 +153,7 @@ real 4K or mixed-monitor clarity.
 The process entry points check for helper mode before tracing and CLI initialization. Normal
 listener startup and the explicit setup command use the same wizard. CLI-only workflows run
 without creating a desktop event loop.
+
+## Diagnostic training samples
+
+Desktop delivery starts one bounded archive worker per diagnostic session. Progress carries its sender to recognition and the finalization gate holds a clone for confirmation. The first nonempty confirmation of a complete preview seals the queue even if injection fails. Dropping all senders without confirmation discards staging. The worker orders submitted segments by index and publishes the WAV and both UTF-8 texts together by directory rename. Queue or storage failures discard the sample independently of delivery.

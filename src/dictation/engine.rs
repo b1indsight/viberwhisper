@@ -600,10 +600,9 @@ impl Recording<'_> {
             .as_mut()
             .expect("voiced segment has an active socket");
         // Preserve a short voiced tail rather than discarding it; padding is silence, not source audio.
-        if self.segment.len() < 2400 {
-            connection
-                .append(&vec![0; 2400 - self.segment.len()])
-                .await?;
+        let padding = 2400usize.saturating_sub(self.segment.len());
+        if padding > 0 {
+            connection.append(&vec![0; padding]).await?;
         }
         let (input, at) = self.segment_input(memory);
         let correlation = format!("{}-{}", self.id, self.index);
@@ -642,6 +641,16 @@ impl Recording<'_> {
                 return Ok(());
             }
         };
+        #[cfg(feature = "diagnostic-logs")]
+        if let Some((progress, _)) = &self.progress
+            && let Some(sample) = &progress.sample
+        {
+            // The streaming appends partition this segment. Include the exact
+            // protocol padding only after a valid response to the commit.
+            let mut submitted = self.segment.clone();
+            submitted.resize(source_samples + padding, 0);
+            sample.realtime(self.index, submitted);
+        }
         // Log lengths without exposing dictation contents.
         tracing::debug!(
             request_id = %correlation,

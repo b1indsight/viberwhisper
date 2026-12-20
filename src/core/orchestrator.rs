@@ -458,12 +458,21 @@ impl HttpSession {
         config: OrchestratorConfig,
         progress: Option<Progress>,
     ) -> Self {
+        #[cfg(feature = "diagnostic-logs")]
+        let sample = progress.as_ref().and_then(|p| p.sample.clone());
         let cancelled = progress.map_or_else(CancellationToken::new, |progress| progress.cancelled);
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<WorkerMsg>(2);
         let (result_tx, result_rx) = mpsc::channel::<WorkerEvent>();
         let worker_cancelled = cancelled.clone();
         let worker = thread::spawn(move || {
-            worker_loop(chunk_rx, result_tx, transcriber, worker_cancelled);
+            worker_loop(
+                chunk_rx,
+                result_tx,
+                transcriber,
+                worker_cancelled,
+                #[cfg(feature = "diagnostic-logs")]
+                sample,
+            );
         });
         Self {
             session_id,
@@ -610,12 +619,25 @@ fn worker_loop(
     result_tx: mpsc::Sender<WorkerEvent>,
     transcriber: Arc<dyn Transcriber>,
     cancelled: CancellationToken,
+    #[cfg(feature = "diagnostic-logs")] sample: Option<crate::training::Sample>,
 ) {
     for WorkerMsg { index, chunk } in rx {
         if cancelled.is_cancelled() {
             continue;
         }
-        transcribe_chunk(index, &chunk, &result_tx, transcriber.as_ref(), &cancelled);
+        transcribe_chunk(
+            index,
+            &chunk,
+            &result_tx,
+            transcriber.as_ref(),
+            &cancelled,
+            &|_wav| {
+                #[cfg(feature = "diagnostic-logs")]
+                if let Some(sample) = &sample {
+                    sample.http(index, _wav);
+                }
+            },
+        );
     }
     debug!("Worker channel closed, exiting");
 }
@@ -626,6 +648,7 @@ fn transcribe_chunk(
     tx: &mpsc::Sender<WorkerEvent>,
     transcriber: &dyn Transcriber,
     cancelled: &CancellationToken,
+    submitted: &dyn Fn(WavChunk),
 ) {
     if cancelled.is_cancelled() {
         return;
@@ -633,7 +656,7 @@ fn transcribe_chunk(
     let _ = tx.send(WorkerEvent::UploadStarted { index });
     debug!(index, bytes = chunk.len(), "Worker transcribing chunk");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        transcriber.transcribe(chunk)
+        transcriber.transcribe_observed(chunk, submitted)
     }))
     .unwrap_or_else(|_| Err(TranscribeError::Internal("transcriber panicked".into())));
     let _ = tx.send(WorkerEvent::Completed { index, result });
@@ -975,6 +998,8 @@ mod tests {
                 result_tx,
                 Arc::new(FixedTranscriber("unused".to_string())),
                 CancellationToken::new(),
+                #[cfg(feature = "diagnostic-logs")]
+                None,
             );
         });
         drop(result_rx);
@@ -1014,6 +1039,8 @@ mod tests {
                 result_tx,
                 Arc::new(FixedTranscriber("unused".to_string())),
                 cancelled,
+                #[cfg(feature = "diagnostic-logs")]
+                None,
             );
         });
         worker.join().unwrap();
