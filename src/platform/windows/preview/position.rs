@@ -82,29 +82,36 @@ fn caret_bounds(window: HWND, bounds: RECT) -> Option<PreviewRect> {
 }
 
 pub(super) fn capture_anchor(thread: u32, focus: HWND) -> Option<PreviewRect> {
+    let anchor = match automation::capture_anchor(focus, None) {
+        Ok(anchor) => anchor,
+        Err(error) => {
+            tracing::debug!(%error, "UIA preview anchor unavailable");
+            None
+        }
+    };
+    // Query fresh native geometry after potentially slow provider calls.
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: Win32 receives correctly sized live structs and validates HWNDs.
-    if unsafe { GetGUIThreadInfo(thread, &mut info) } == 0 || info.hwndFocus != focus {
-        return None;
-    }
-    if !info.hwndCaret.is_null()
-        && let Some(rect) = caret_bounds(info.hwndCaret, info.rcCaret)
-    {
-        return Some(rect);
-    }
-    match automation::capture_anchor(focus, None) {
-        Ok(Some(rect)) => return Some(rect),
-        Ok(None) => {}
-        Err(error) => tracing::debug!(%error, "UIA preview anchor unavailable"),
-    }
-    // A provider query can outlive a focus change; do not reuse the old native fallback.
-    if super::thread_focus(thread).ok() != Some(focus)
+    if unsafe { GetGUIThreadInfo(thread, &mut info) } == 0
+        || info.hwndFocus != focus
         || unsafe { GetForegroundWindow() } != unsafe { GetAncestor(focus, GA_ROOT) }
     {
         return None;
+    }
+    let native = || {
+        if info.hwndCaret.is_null() {
+            return None;
+        }
+        caret_bounds(info.hwndCaret, info.rcCaret)
+    };
+    if let Some(anchor) = anchor {
+        return Some(anchor.with_native_fallback(native));
+    }
+    if let Some(rect) = native() {
+        return Some(rect);
     }
     // As with the parent's password check, limit control-specific assumptions
     // to native text controls; a browser renderer HWND is not an input rectangle.
@@ -158,7 +165,8 @@ pub(super) fn capture_after_click(
             && super::thread_focus(thread)? == focus,
         "Clicked input changed while capturing its position"
     );
-    Ok(anchor)
+    // A native HWND alone cannot qualify the clicked editor.
+    Ok(anchor.with_native_fallback(|| None))
 }
 
 pub(super) fn work_area(anchor: PreviewRect) -> Option<PreviewRect> {
@@ -223,6 +231,26 @@ mod tests {
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         DPI_AWARENESS_CONTEXT_UNAWARE, GetThreadDpiAwarenessContext,
     };
+
+    #[test]
+    fn automation_caret_precedes_native_caret_then_control() {
+        use automation::Anchor;
+        let caret = PreviewRect::new(42., 10., 0., 16.).unwrap();
+        let native = PreviewRect::new(41., 10., 1., 16.).unwrap();
+        let control = PreviewRect::new(0., 0., 300., 200.).unwrap();
+        assert_eq!(
+            Anchor::Caret(caret).with_native_fallback(|| panic!()),
+            caret
+        );
+        assert_eq!(
+            Anchor::Control(control).with_native_fallback(|| Some(native)),
+            native
+        );
+        assert_eq!(
+            Anchor::Control(control).with_native_fallback(|| None),
+            control
+        );
+    }
 
     #[test]
     fn scaled_caret_converts_position_and_size_on_a_secondary_display() {

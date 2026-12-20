@@ -5,7 +5,7 @@ use std::ptr::{NonNull, null};
 use anyhow::{Result, anyhow, ensure};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
-use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_application_services::{AXError, AXTextMarkerRange, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFBoolean, CFRange, CFRetained, CFString, CFType};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -20,6 +20,29 @@ fn attribute(element: &AXUIElement, name: &'static str) -> Result<CFRetained<AXV
     )?
     .downcast::<AXValue>()
     .map_err(|_| anyhow!("输入位置的辅助功能类型无效"))
+}
+
+fn marker_at_end(selection: &AXTextMarkerRange) -> CFRetained<AXTextMarkerRange> {
+    // SAFETY: Both endpoints come from the same live AX range. Keep marker data opaque.
+    unsafe {
+        let end = selection.end_marker();
+        AXTextMarkerRange::new(None, &end, &end)
+    }
+}
+
+fn marker_bounds(element: &AXUIElement) -> Result<PreviewRect> {
+    let selection = copy_attribute(
+        element,
+        &CFString::from_static_str("AXSelectedTextMarkerRange"),
+        "preview text marker",
+    )?
+    .downcast::<AXTextMarkerRange>()
+    .map_err(|_| anyhow!("输入位置的文本标记类型无效"))?;
+    range_bounds(
+        element,
+        "AXBoundsForTextMarkerRange",
+        &marker_at_end(&selection),
+    )
 }
 
 fn caret_bounds(element: &AXUIElement) -> Result<PreviewRect> {
@@ -41,11 +64,19 @@ fn caret_bounds(element: &AXUIElement) -> Result<PreviewRect> {
     range.length = 0;
     let parameter = unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) }
         .ok_or_else(|| anyhow!("无法构造输入位置范围"))?;
+    range_bounds(element, "AXBoundsForRange", &parameter)
+}
+
+fn range_bounds(
+    element: &AXUIElement,
+    name: &'static str,
+    parameter: &CFType,
+) -> Result<PreviewRect> {
     let mut result: *const CFType = null();
     let status = unsafe {
         element.copy_parameterized_attribute_value(
-            &CFString::from_static_str("AXBoundsForRange"),
-            &parameter,
+            &CFString::from_static_str(name),
+            parameter,
             NonNull::from(&mut result),
         )
     };
@@ -108,6 +139,10 @@ fn input_bounds(element: &AXUIElement) -> Result<PreviewRect> {
 /// Geometry is advisory: unsupported controls keep the existing centered preview.
 pub(super) fn capture_anchor(element: Option<&AXUIElement>) -> Option<PreviewRect> {
     let element = element?;
+    // Web editors can expose valid markers even when numeric ranges have zero height.
+    if let Ok(rect) = marker_bounds(element) {
+        return Some(rect);
+    }
     match caret_bounds(element) {
         Ok(rect) => return Some(rect),
         Err(error) => tracing::debug!(%error, "Caret bounds unavailable; trying input bounds"),
@@ -250,4 +285,33 @@ pub(super) fn origin(
 ) -> NSPoint {
     let (x, y) = preview_origin(anchor, (size.width, size.height), work);
     NSPoint::new(x, screen_top - y - size.height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_caret_collapses_a_selection_to_its_end() {
+        let mut start = 1u8;
+        let mut end = 2u8;
+        // SAFETY: Each pointer addresses one initialized byte copied by AX.
+        let selection = unsafe {
+            AXTextMarkerRange::with_bytes(
+                None,
+                NonNull::from(&mut start),
+                1,
+                NonNull::from(&mut end),
+                1,
+            )
+        };
+        let caret = marker_at_end(&selection);
+        // SAFETY: The range owns the copied markers. Check lengths before reading.
+        unsafe {
+            for marker in [caret.start_marker(), caret.end_marker()] {
+                assert_eq!(marker.length(), 1);
+                assert_eq!(marker.byte_ptr().read(), end);
+            }
+        }
+    }
 }
