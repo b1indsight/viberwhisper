@@ -81,3 +81,7 @@ access. It is compiled only for tests.
 |---|---|
 | `reqwest` | Blocking HTTP client and streaming multipart body |
 | `serde_json` | Transcription response parsing |
+
+## Diagnostic training samples
+
+The HTTP worker observes the immutable prepared WAV after successful upload, once across retries. Only diagnostic desktop sessions route this payload and its source index to the training archive. Silent chunks produce no callback.

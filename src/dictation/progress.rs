@@ -27,12 +27,16 @@ struct State {
 pub struct Progress {
     state: Arc<Mutex<State>>,
     notify: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(feature = "diagnostic-logs")]
+    pub(crate) sample: Option<crate::training::Sample>,
     pub cancelled: CancellationToken,
 }
 
 impl Progress {
     pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
+            #[cfg(feature = "diagnostic-logs")]
+            sample: None,
             state: Arc::default(),
             notify: Arc::new(notify),
             cancelled: CancellationToken::new(),

@@ -126,6 +126,8 @@ fn take_pending_restart_event(
 }
 
 pub(super) struct ListenerApplication {
+    #[cfg(feature = "diagnostic-logs")]
+    archives: crate::training::Archives,
     machine: RecordingSessionMachine,
     recorder: AudioRecorder,
     orchestrator: Arc<SessionOrchestrator>,
@@ -192,6 +194,8 @@ impl ListenerApplication {
         let preview_proxy = proxy.clone();
         platform.tray.set_mic_gain(recorder.gain, false);
         Self {
+            #[cfg(feature = "diagnostic-logs")]
+            archives: Default::default(),
             machine: RecordingSessionMachine::new(),
             recorder,
             orchestrator,
@@ -609,6 +613,8 @@ impl ListenerApplication {
         if matches!(initial_event, SessionEvent::ShutdownRequested) {
             self.pending_restart = None;
             self.cancel_finalization();
+            #[cfg(feature = "diagnostic-logs")]
+            self.archives.cancel();
         }
 
         let mut events = VecDeque::from([initial_event]);
@@ -706,6 +712,11 @@ impl ListenerApplication {
         } else {
             None
         };
+        #[cfg(feature = "diagnostic-logs")]
+        let progress = progress.map(|mut progress| {
+            progress.sample = self.archives.begin();
+            progress
+        });
         // Fail closed until the preview worker captures a destination. Headless
         // evaluation deliberately keeps its separate, time-based policy.
         let scene_progress = progress.clone().filter(|_| self.orchestrator.is_realtime());
@@ -745,6 +756,9 @@ impl ListenerApplication {
             }
             return SessionEvent::SessionStarted { session_id };
         }
+        let gate = FinalizationGate::new().with_scene(scene_progress);
+        #[cfg(feature = "diagnostic-logs")]
+        let gate = gate.with_sample(progress.as_ref().and_then(|p| p.sample.clone()));
         if let Some(progress) = progress {
             self.streaming_preview = Some(StreamingPreview {
                 session_id,
@@ -755,7 +769,7 @@ impl ListenerApplication {
         }
         let (stop, receiver) = mpsc::channel();
         let (commands, events) = mpsc::channel();
-        let gate = Arc::new(FinalizationGate::new().with_scene(scene_progress));
+        let gate = Arc::new(gate);
         self.finalization = Some(FinalizationTask {
             session_id,
             gate: gate.clone(),
@@ -972,6 +986,8 @@ impl ApplicationHandler<AppEvent> for ListenerApplication {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.pending_restart = None;
         self.cancel_finalization();
+        #[cfg(feature = "diagnostic-logs")]
+        self.archives.shutdown();
         self.orchestrator.shutdown();
         match &self.output {
             ListenerOutput::Delivery { post_processor, .. } => post_processor.shutdown(),

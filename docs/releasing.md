@@ -149,8 +149,10 @@ Windows launcher; disk failure or abrupt process termination is not a durability
 
 **Sensitive data warning:** diagnostic logs can contain complete model prompts, context/memory,
 recognized text, and model outputs, including personal or work secrets. Use only in a trusted test
-environment, inspect and redact before sharing, and delete files when no longer needed. Diagnostic
-logging does not save raw audio/WAV/PCM, base64 audio, or authentication headers. Known-key redaction
+environment, inspect and redact before sharing, and delete files when no longer needed. The diagnostic desktop also stores [training samples](usage.md#诊断包训练样本)
+under `training-samples/` beside the configuration. This includes submitted speech, final preview
+and first confirmed text. Normal exit discards unpublished samples, including pending confirmations. Published samples and staging directories left by a crash require manual deletion.
+The JSONL log itself does not save raw audio/WAV/PCM, base64 audio, or authentication headers. Known-key redaction
 is not a guarantee that secrets spoken or embedded in model text are safe. Logs are never
 automatically uploaded; workflow artifact uploads contain packages, not testers' runtime logs.
 
