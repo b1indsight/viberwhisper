@@ -56,8 +56,16 @@ cargo fmt              # Format code
 
 # Development tool (requires the dev-tools feature, enabled by cargo lab)
 cargo lab --help
+cargo lab evaluate --help
 cargo test --locked --features dev-tools --bin prompt-lab
 ```
+
+### Recognition Quality Evaluation
+
+Always use `prompt-lab evaluate` (via `cargo lab evaluate`) for speech recognition and prompt
+quality evaluations, including short-audio tests and both sides of comparisons. Report results
+from the generated JSON reports. If evaluation is blocked, explain what is missing. Do not
+substitute `convert`, direct API requests, custom scripts, or unit tests for an evaluation.
 
 ### Version Control Commands
 
