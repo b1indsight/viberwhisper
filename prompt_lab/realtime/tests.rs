@@ -102,7 +102,6 @@ fn discarded_metadata_and_history_leaks_fail_local_checks() {
             "memory_candidates":[{"kind":"proper_noun","text":"invented"}]}),
     }];
     let checks = expected.check(
-        &viberwhisper::development::Snapshot { contexts: vec![] },
         &segments,
         &viberwhisper::development::Snapshot { contexts: vec![] },
         "old secret",
@@ -136,7 +135,7 @@ fn a_topic_string_can_reuse_an_existing_snapshot_label_without_a_kind() {
     }];
     assert!(
         Expectations::default()
-            .check(&snapshot, &traces, &snapshot, "ready")
+            .check(&traces, &snapshot, "ready")
             .iter()
             .all(|check| check.passed)
     );
@@ -175,7 +174,7 @@ fn ungrounded_candidates_fail_metadata_checks_even_when_text_is_valid() {
     }))
     .unwrap();
     expected.validate().unwrap();
-    let checks = expected.check(&empty, &traces, &learned, "使用Redis缓存。");
+    let checks = expected.check(&traces, &learned, "使用Redis缓存。");
     assert!(
         checks
             .iter()
@@ -195,7 +194,6 @@ fn metadata_passed(output: serde_json::Value) -> bool {
     let empty = Snapshot { contexts: vec![] };
     Expectations::default()
         .check(
-            &empty,
             &[SegmentTrace {
                 prompt_input: None,
                 index: 0,
@@ -237,7 +235,6 @@ fn context_assertions_round_trip_and_compare_exact_raw_strings() {
             json!("Project"),
         ] {
             let checks = expected.check(
-                &empty,
                 &[SegmentTrace {
                     prompt_input: None,
                     index: 0,
@@ -430,4 +427,37 @@ fn old_cases_are_rejected_before_deserializing_legacy_assertions() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("migrate") && error.contains("rerun"));
+}
+
+#[test]
+fn scene_assertions_distinguish_sent_quotes_from_stored_history() {
+    let stored: Snapshot = serde_json::from_value(json!({"contexts":[{
+        "id":"other", "label":"other", "long_term":[], "candidates":[], "history":["old quote"]
+    }]}))
+    .unwrap();
+    let expected: Expectations = serde_json::from_value(json!({
+        "input":{"history_absent":["old quote"]},
+        "memory":{"history_present":["old quote"]}
+    }))
+    .unwrap();
+    let mut segment = SegmentTrace {
+        index: 0,
+        source_samples: 24_000,
+        prompt_input: None,
+        input: Snapshot::default(),
+        output: json!({"text":"ready", "context":"project", "memory_candidates":[]}),
+    };
+    assert!(
+        expected
+            .check(std::slice::from_ref(&segment), &stored, "ready")
+            .iter()
+            .all(|check| check.passed)
+    );
+    segment.input = stored.clone();
+    assert!(
+        expected
+            .check(&[segment], &stored, "ready")
+            .iter()
+            .any(|check| !check.passed)
+    );
 }

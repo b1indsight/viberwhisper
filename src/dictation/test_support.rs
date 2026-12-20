@@ -59,6 +59,12 @@ pub(super) async fn accept_session(listener: &TcpListener) -> WebSocketStream<Tc
 }
 
 pub(super) async fn declare_prefix(socket: &mut WebSocketStream<TcpStream>, id: &str) -> Value {
+    let prefix = declare_text(socket, id).await;
+    declare_text(socket, &format!("history-{id}")).await;
+    prefix
+}
+
+pub(super) async fn declare_text(socket: &mut WebSocketStream<TcpStream>, id: &str) -> Value {
     let declared = expect_event(socket, "conversation.item.create").await;
     let mut item = declared["item"].clone();
     item["id"] = json!(id);
@@ -109,6 +115,7 @@ pub(super) async fn delete_audio(socket: &mut WebSocketStream<TcpStream>, id: &s
 
 pub(super) async fn delete_segment(socket: &mut WebSocketStream<TcpStream>, id: &str) {
     delete_audio(socket, id).await;
+    delete_audio(socket, &format!("history-prefix-{id}")).await;
     delete_audio(socket, &format!("prefix-{id}")).await;
 }
 

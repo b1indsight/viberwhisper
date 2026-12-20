@@ -148,6 +148,12 @@ impl NativeTarget {
 }
 
 impl DeliveryTarget for NativeTarget {
+    fn scene_key(&self) -> Option<u64> {
+        (!self.title.trim().is_empty()).then(|| {
+            crate::platform::preview::scene_key((self.process, self.window as usize, &self.title))
+        })
+    }
+
     fn preview_anchor(&self) -> Option<PreviewRect> {
         self.anchor
     }

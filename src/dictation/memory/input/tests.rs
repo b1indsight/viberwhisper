@@ -69,6 +69,46 @@ fn natural_reference_preserves_terms_corrections_and_history_without_program_fie
 }
 
 #[test]
+fn rendering_ignores_recency_churn_without_changing_retrieval_order() {
+    let mut snapshot: super::Snapshot = serde_json::from_value(json!({"contexts":[{
+        "id":"A", "label":"A", "long_term":[], "history":["recent"],
+        "candidates":[{"context":"A","kind":"proper_noun","text":"Alpha","supporting_recordings":1}]
+    }, {
+        "id":"B", "label":"B", "long_term":[], "history":["new","old"],
+        "candidates":[
+            {"context":"B","kind":"proper_noun","text":"Zulu","supporting_recordings":3},
+            {"context":"B","kind":"proper_noun","text":"Bravo","supporting_recordings":2},
+            {"context":"B","kind":"proper_noun","text":"Able","supporting_recordings":1}
+        ]
+    }]}))
+    .unwrap();
+    let original = snapshot.clone();
+    let rendered = snapshot.reference_text();
+    assert_eq!(snapshot, original);
+    assert!(rendered.contains("候选参考词：Bravo、Zulu、Able。"));
+    assert!(rendered.find("Zulu").unwrap() < rendered.find("recent").unwrap());
+
+    // Reordering the same evidence must not invalidate a cached text prefix.
+    snapshot.contexts.reverse();
+    snapshot.contexts[0].candidates.reverse();
+    snapshot.contexts[0].candidates[1].supporting_recordings += 2;
+    assert_eq!(snapshot.reference_text(), rendered);
+    snapshot.contexts[1].history.insert(0, "latest".into());
+    let updated = snapshot.reference_text();
+    assert_eq!(
+        rendered.split_once("recent").unwrap().0,
+        updated.split_once("latest").unwrap().0
+    );
+    assert!(updated.find("latest").unwrap() < updated.find("recent").unwrap());
+
+    // A tie in the number of repeated terms is broken by topic ID, not recency.
+    snapshot.contexts[0].candidates[1].supporting_recordings = 1;
+    snapshot.contexts[1].candidates[0].supporting_recordings = 2;
+    let tied = snapshot.reference_text();
+    assert!(tied.find("Alpha").unwrap() < tied.find("Bravo").unwrap());
+}
+
+#[test]
 fn dynamic_context_cannot_evict_a_frozen_prefix_at_the_joint_budget_limit() {
     // A later topic adds JSON envelope overhead even after all its history is trimmed.
     // Reserve the accepted vocabulary and remove dynamic-only topics before altering it.
@@ -112,5 +152,100 @@ fn dynamic_context_cannot_evict_a_frozen_prefix_at_the_joint_budget_limit() {
                 .long_term,
             context.long_term
         );
+    }
+}
+
+#[test]
+fn confirmed_corrections_precede_unconfirmed_topics() {
+    let mut snapshot: super::Snapshot = serde_json::from_value(json!({"contexts":[{
+        "id":"A", "label":"A", "long_term":[], "history":["transient"],
+        "candidates":[{"context":"A","kind":"proper_noun","text":"Draft","supporting_recordings":1}]
+    }, {
+        "id":"Z", "label":"Z", "long_term":[], "candidates":[], "history":[],
+        "corrections":[{"from":"Rustt","to":"Rust"}]
+    }]}))
+    .unwrap();
+    let before = snapshot.reference_text();
+    assert!(before.find("Rustt").unwrap() < before.find("Draft").unwrap());
+    snapshot.contexts[0].history.clear();
+    snapshot.contexts[0].candidates[0].term.text = "Changed".into();
+    let after = snapshot.reference_text();
+    assert_eq!(
+        before.split_once("Draft").unwrap().0,
+        after.split_once("Changed").unwrap().0
+    );
+}
+
+#[test]
+fn quotes_follow_the_latest_topic_in_the_matching_window_only() {
+    use crate::dictation::progress::Scene;
+
+    let mut memory = Memory::seeded(Default::default(), vec![], 0);
+    let mut add = |id: &str, window, topic, at| {
+        let result = crate::dictation::DictationResult::parse(
+            &json!({"text":id, "context":topic, "memory_candidates":[]}).to_string(),
+        )
+        .unwrap();
+        memory.learn(id, 0, &result, at);
+        memory.associate_window(id, Scene::Window(window));
+    };
+    add("old", 1, "project", 1);
+    add("first", 1, "project", 2);
+    add("second", 1, "project", 3);
+    add("other-topic", 1, "chat", 4);
+    add("third", 1, "project", 5);
+    // Newer records from a different window, even in the same topic, cannot
+    // displace the three most recent matching utterances.
+    add("private", 2, "project", 6);
+    add("elsewhere", 2, "chat", 7);
+    let prefix = memory.stable_prefix();
+    let quotes = |scene, at| {
+        memory
+            .scene_input(&prefix, at, scene)
+            .dynamic
+            .contexts
+            .into_iter()
+            .flat_map(|context| context.history)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(quotes(Scene::Window(1), 7), ["third", "second", "first"]);
+    assert_eq!(quotes(Scene::Window(2), 7), ["elsewhere"]);
+    assert_eq!(quotes(Scene::Headless, 7), ["elsewhere", "other-topic"]);
+    assert!(quotes(Scene::Unavailable, 7).is_empty());
+    assert!(quotes(Scene::Window(3), 7).is_empty());
+    assert!(quotes(Scene::Window(1), 0).is_empty());
+    assert_eq!(quotes(Scene::Window(1), 604), ["third"]);
+    assert!(quotes(Scene::Window(1), 605).is_empty());
+    assert!(
+        memory
+            .scene_input(&prefix, 7, Scene::Window(1))
+            .for_segment(23_999)
+            .dynamic
+            .contexts
+            .is_empty()
+    );
+    assert_eq!(memory.snapshot(7).contexts.len(), 2);
+}
+
+#[test]
+fn unavailable_scene_keeps_terms_but_does_not_recover_quotes_from_disk() {
+    use crate::dictation::progress::Scene;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.json");
+    let mut memory = Memory::load(Some(path.clone()), Default::default(), 1).unwrap();
+    let result = crate::dictation::DictationResult::parse(
+        r#"{"text":"use Orion","context":"project","memory_candidates":["Orion"]}"#,
+    )
+    .unwrap();
+    memory.learn("recording", 0, &result, 1);
+    memory.associate_window("recording", Scene::Window(42));
+    memory.save().unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("window"));
+    let restored = Memory::load(Some(path), Default::default(), 2).unwrap();
+    for scene in [Scene::Window(42), Scene::Unavailable] {
+        let input = restored.scene_input(&restored.stable_prefix(), 2, scene);
+        assert!(input.dynamic.history_is_empty());
+        assert_eq!(input.dynamic.contexts[0].candidates[0].term.text, "Orion");
     }
 }

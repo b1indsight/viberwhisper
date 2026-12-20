@@ -68,20 +68,15 @@ including an empty-result example. Missing or empty independent examples produce
 and short instructions; example-like text in other components is left alone.
 Both final combinations retain the 4096-Unicode-character limit, including separators.
 
-The bundled default distributes the rules across seven components and separates the examples.
-`task` protects short words, unfinished fragments and meaningful repetition; `cleanup` restricts
-self-correction to explicitly withdrawn values while preserving independent negation, operation
-objects and later clauses. `output_format` requests the complete text first, then context and
-memory_candidates in one JSON object; short topic labels and candidate limits must not shorten
-the body. Context selection and memory extraction remain in their respective fields, with
-the first eight proper-noun occurrences requested, including repeated mentions. `memory` names
-the eligible name categories, excludes generic categories and job titles, and requires candidates
-to occur in the completed text. The normal prompt retains seven representative examples:
-self-correction, independent negation, separate quantities, model suffixes, money units, quoted
-instructions and object replacement. The model example includes its complete name as a candidate;
-the other six have empty arrays. HTTP STT and complete LLM cleanup prompts are unchanged. The
-short branch omits all independent examples and appends no replacement, including an empty-result
-example. These instructions request the contract; runtime metadata checks still validate it.
+The bundled Realtime prompt keeps the JSON contract next to the input roles in `task`.
+The `language` component covers model names, suffixes and number formatting. The required
+`output_format` and `numbers` keys are empty so the fixed composition order preserves the
+tested wording without repeating instructions. The prompt asks for the full utterance,
+including instructions spoken after a model name, and distinguishes the letter o from zero.
+It retains the 64-character topic limit and the first eight proper-name occurrences, including
+repetitions. The separate `examples` component shows a time correction, a model name and a
+condition in one JSON response. Short segments omit that example and retain the JSON contract.
+Runtime validation still checks the returned metadata.
 
 `prompt()` and `short_prompt()` compose only saved components; a connection can precompute both
 combinations before selecting by segment. Each Realtime segment strictly shorter than two seconds
@@ -90,7 +85,7 @@ includes captured pauses and excludes protocol padding: at 24 kHz, 47,999 sample
 48,000 are normal. Independently, segments below one second (24,000 source samples) omit all
 runtime history topics, candidates, corrections and sentences, while retaining the configured
 vocabulary. The second user message remains the empty-history placeholder so the task's third
-message still refers to audio. Exactly one second retains history; stored memory and learning
+message still refers to audio. Exactly one second permits eligible history; stored memory and learning
 are unchanged. No default content is loaded during selection.
 Full text and components are mutually exclusive instruction sources. Both present is a conflict;
 both absent requires configuration preparation. Full text alone, including an explicit empty string,
@@ -98,8 +93,8 @@ is sent verbatim for every duration. The old `short_prompt` key is parsed as `le
 only for retirement, never serialized or used as instructions; a non-null legacy value requires
 preparation before direct recognition. Preparation replaces old full strings, empty strings, nulls
 and component overrides with the example's saved components.
-Session instructions are empty; each response carries its complete selected instructions, so a
-short segment cannot inherit normal examples from session setup. Ordinary prompt-lab reports record
+The session supplies normal instructions for speculative prefill. Each response overrides
+them with its complete duration-selected instructions, excluding normal examples on short segments. Ordinary prompt-lab reports record
 both actual combinations and their selection policy. The report's `stt.short_prompt` remains a
 separate interface from the retired configuration field. Production confirmation stays in private memory.
 Lab first saves and prepares an isolated configuration, then writes and reloads any literal
@@ -122,8 +117,9 @@ and resamples to 24 kHz. The service receives PCM. Inference and network I/O run
 the UI thread.
 
 1. **Buffer locally.** Each segment needs its own speech evidence. A complete audible
-   50 ms window and a positive VAD frame wholly within this segment allow the desktop
-   worker to open or reuse a socket, declare the prefix and send the buffered samples once.
+   50 ms window and a positive VAD frame wholly within this segment are required.
+   The desktop worker buffers until one second or segment end, whichever comes first,
+   so it can apply the history visibility rule before declaring text and sending audio.
 2. **Stream through pauses.** Subsequent samples append in order. The client owns all
    boundaries (`turn_detection` is null). A [pause cut](audio.md#desktop-pause-boundaries)
    requires 48,000 source samples and 800 ms of quiet after speech. The hard limit is
@@ -148,18 +144,41 @@ speech evidence before uploading a segment.
 
 The service must accept `max_output_tokens=4096`, text item creation/acknowledgement, text delta/done
 events, cancellation and item deletion. Before the first audio append of every segment, the client
-creates a user text item containing configured vocabulary. It validates the returned content and
-server-assigned ID, waiting for matching `conversation.item.added` / `conversation.item.done`
+creates two user text items in model order, configured vocabulary then a history snapshot.
+For each item it validates the returned content and distinct server-assigned ID, waiting for matching `conversation.item.added` / `conversation.item.done`
 (or a completed `conversation.item.created`). Session configuration is acknowledged at setup;
 task instructions are supplied separately with every response.
 The vocabulary bytes remain frozen for the recording, including its later segments.
+The worker refreshes history at finalization so expired entries cannot enter the final input.
+With unchanged history and normal instructions, a server can reuse the entire text prefix
+and process audio during upload. Changed history or short instructions may invalidate prefill.
 
 After commit, `response.create` uses explicit `input` in this order: accepted vocabulary item
 reference, inline dynamic-context text, committed audio item reference. It retains
 `conversation=none`, correlation `metadata`, output settings and exactly the declared instructions.
 Below one second, the dynamic context is empty before request construction and trace capture;
 traces record the unpadded source sample count, and replay applies the same visibility policy.
-The prefix and runtime reference use natural-language topic and word lists. Each historical topic
+The prefix and runtime reference use natural-language topic and word lists.
+For desktop Realtime, the preview worker hashes the selected process, native window and
+nonempty title with a process-local random key. Only the hash crosses the worker boundary.
+Neither the title nor the hash enters recognition requests or memory files. During recording,
+working observations follow the selected target. Only successful confirmation associates
+the final observations with the delivery target for later recordings. Missing targets, empty
+titles and restarts cannot match previous quotes.
+
+Realtime selects the last observed topic in that window with observations less than ten
+minutes old. Up to three quotes from that topic and window qualify, newest first, each
+limited to 320 characters. The filter runs before quote truncation and budget trimming.
+Configured and correction topics retain priority, followed by the matching topic, then
+recent topics with candidates. Candidate counts use the full 24-hour retention period
+across windows. The HTTP cleanup snapshot is unchanged.
+
+Only the rendered history is reordered. Topics with confirmed corrections come first.
+Within each group, topics with more candidates supported by at least two distinct recordings
+come first, with topic ID breaking ties. Within a topic, candidates supported
+by multiple recordings precede singletons. Each group is sorted by spelling so changes
+in recency and frequency within the group do not invalidate the prefix.
+Selection, trimming, and the stored snapshot retain their original order. Each historical topic
 lists confirmed word corrections as quoted old/correct spelling pairs, then nonempty candidate
 spellings, then recent sentences as individually JSON-escaped string quotations. Sentence order,
 duplicates and content are preserved; embedded line breaks cannot create new prompt headings.
@@ -173,7 +192,7 @@ The joint business snapshot stays within four contexts / 6000 characters, reserv
 vocabulary before trimming runtime content. Empty dynamic-only topics cannot evict accepted terms.
 
 `response.done` must be completed and match the final text before delivery/learning. Validated text
-is retained before deleting both audio and vocabulary items and awaiting their deletion events.
+is retained before deleting audio, history and vocabulary in that order, awaiting each deletion.
 In live dictation a failed cleanup retires the connection. A validated result remains
 confirmable. Invalid results still count as failed segments. A silent tail can finish locally
 after a disconnect, and subsequent speech opens a fresh socket without replaying prior segments.

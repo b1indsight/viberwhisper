@@ -1,7 +1,7 @@
 //! Realtime audio dictation with locally owned context and memory.
 
 #[cfg(feature = "dev-tools")]
-pub const INPUT_LAYOUT: &str = "stable-prefix-dynamic-audio-v3";
+pub const INPUT_LAYOUT: &str = "stable-prefix-dynamic-audio-v5";
 pub(crate) const UNKNOWN_CONTEXT: &str = "未知语境";
 
 pub(crate) mod config;

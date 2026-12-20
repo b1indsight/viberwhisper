@@ -4,8 +4,18 @@ use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
 
+/// Only headless replay may infer a scene without a captured desktop destination.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Scene {
+    #[default]
+    Headless,
+    Unavailable,
+    Window(u64),
+}
+
 #[derive(Default)]
 struct State {
+    scene: Scene,
     text: String,
     notified: bool,
     closed: bool,
@@ -27,6 +37,14 @@ impl Progress {
             notify: Arc::new(notify),
             cancelled: CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn set_destination(&self, key: Option<u64>) {
+        self.state.lock().unwrap().scene = key.map_or(Scene::Unavailable, Scene::Window);
+    }
+
+    pub(super) fn scene(&self) -> Scene {
+        self.state.lock().unwrap().scene
     }
 
     pub(super) fn publish(&self, text: String) {

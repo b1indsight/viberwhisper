@@ -706,6 +706,12 @@ impl ListenerApplication {
         } else {
             None
         };
+        // Fail closed until the preview worker captures a destination. Headless
+        // evaluation deliberately keeps its separate, time-based policy.
+        let scene_progress = progress.clone().filter(|_| self.orchestrator.is_realtime());
+        if let Some(progress) = &scene_progress {
+            progress.set_destination(None);
+        }
         let started = self
             .orchestrator
             .start_session_with_progress(session_id, progress.clone());
@@ -749,7 +755,7 @@ impl ListenerApplication {
         }
         let (stop, receiver) = mpsc::channel();
         let (commands, events) = mpsc::channel();
-        let gate = Arc::new(FinalizationGate::new());
+        let gate = Arc::new(FinalizationGate::new().with_scene(scene_progress));
         self.finalization = Some(FinalizationTask {
             session_id,
             gate: gate.clone(),

@@ -640,6 +640,14 @@ fn ordinary_realtime_keeps_main_protocol_memory_and_one_connection() {
             for kind in ["conversation.item.added", "conversation.item.done"] {
                 send(&mut socket, json!({"type":kind,"item":item}));
             }
+            let history = format!("history-{index}");
+            let mut history_item = event(&mut socket, "conversation.item.create")["item"].clone();
+            history_item["id"] = json!(history);
+            history_item["status"] = json!("completed");
+            send(
+                &mut socket,
+                json!({"type":"conversation.item.created","item":history_item}),
+            );
             event(&mut socket, "input_audio_buffer.commit");
             let audio = format!("audio-{index}");
             send(
@@ -647,6 +655,10 @@ fn ordinary_realtime_keeps_main_protocol_memory_and_one_connection() {
                 json!({"type":"input_audio_buffer.committed","item_id":audio}),
             );
             let request = event(&mut socket, "response.create");
+            assert_eq!(
+                history_item["content"],
+                request["response"]["input"][1]["content"]
+            );
             let text = json!({"text":if index == 2 { " \t\n" } else { CLEANED },
                 "context":"项目","memory_candidates":["维伯耳语"]})
             .to_string();
@@ -659,7 +671,7 @@ fn ordinary_realtime_keeps_main_protocol_memory_and_one_connection() {
                 send(&mut socket, response);
             }
             requests.push(request);
-            for id in [&audio, &prefix] {
+            for id in [&audio, &history, &prefix] {
                 assert_eq!(
                     event(&mut socket, "conversation.item.delete")["item_id"],
                     *id
@@ -698,7 +710,10 @@ fn ordinary_realtime_keeps_main_protocol_memory_and_one_connection() {
         .report;
     drop(runner);
     let requests = server.join().unwrap();
-    assert_eq!(requests[0]["session"]["instructions"], "");
+    assert_eq!(
+        requests[0]["session"]["instructions"],
+        "candidate integrated instructions"
+    );
     assert_eq!(report.status, RunStatus::Incomplete);
     assert_eq!(report.failures.len(), 1);
     assert!(report.samples[2].hypothesis.is_none());

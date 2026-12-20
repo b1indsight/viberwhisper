@@ -133,19 +133,30 @@ impl PendingPreview {
 }
 
 /// Cancellation is also checked by the typer after its platform focus delay.
-pub(super) struct FinalizationGate(AtomicBool);
+pub(super) struct FinalizationGate {
+    cancelled: AtomicBool,
+    scene_progress: Option<crate::dictation::Progress>,
+}
 
 impl FinalizationGate {
     pub(super) fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self {
+            cancelled: AtomicBool::new(false),
+            scene_progress: None,
+        }
+    }
+
+    pub(super) fn with_scene(mut self, progress: Option<crate::dictation::Progress>) -> Self {
+        self.scene_progress = progress;
+        self
     }
 
     pub(super) fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn type_text_if_active(
@@ -386,6 +397,14 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
     }
 
     fn publish_destination(&self, stopped: bool, notify: &impl Fn(PreviewUpdate) -> bool) -> bool {
+        if let Some(progress) = &self.gate.scene_progress {
+            progress.set_destination(
+                self.target
+                    .as_ref()
+                    .ok()
+                    .and_then(DeliveryTarget::scene_key),
+            );
+        }
         notify(PreviewUpdate::Destination {
             session_id: self.session_id,
             destination: self.destination(),
