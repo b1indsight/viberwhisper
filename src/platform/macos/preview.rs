@@ -111,6 +111,26 @@ impl NativeTarget {
 }
 
 impl DeliveryTarget for NativeTarget {
+    fn scene_key(&self) -> Option<u64> {
+        let title = copy_attribute(
+            &self.window,
+            &CFString::from_static_str("AXTitle"),
+            "scene lookup",
+        )
+        .ok()?
+        .downcast::<CFString>()
+        .ok()?
+        .to_string();
+        if title.trim().is_empty() {
+            return None;
+        }
+        Some(crate::platform::preview::scene_key((
+            self.application.processIdentifier(),
+            &*self.window,
+            title,
+        )))
+    }
+
     fn preview_anchor(&self) -> Option<PreviewRect> {
         self.anchor
     }

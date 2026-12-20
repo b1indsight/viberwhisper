@@ -260,15 +260,13 @@ impl Expectations {
         Ok(())
     }
 
-    pub fn check(
-        &self,
-        before: &Snapshot,
-        segments: &[SegmentTrace],
-        after: &Snapshot,
-        text: &str,
-    ) -> Vec<Check> {
+    pub fn check(&self, segments: &[SegmentTrace], after: &Snapshot, text: &str) -> Vec<Check> {
         let mut checks = Vec::new();
-        self.input.check(before, "input", &mut checks);
+        // Stored memory can include quotes from unrelated scenes. Assert against
+        // the first actual request, before learning from this recording.
+        let empty = Snapshot::default();
+        let input = segments.first().map_or(&empty, |segment| &segment.input);
+        self.input.check(input, "input", &mut checks);
         self.memory.check(after, "memory", &mut checks);
         let mut candidates = Vec::new();
         for trace in segments {
@@ -465,7 +463,6 @@ impl RealtimeReport {
                     );
                 }
                 let checks = step.expect.check(
-                    &row.before,
                     &row.segments,
                     &row.after,
                     sample.hypothesis.as_deref().unwrap_or_default(),
@@ -506,7 +503,6 @@ pub(crate) fn run(
             );
             let after = evaluator.snapshot(at);
             let checks = step.expect.check(
-                &before,
                 &segments,
                 &after,
                 result.as_ref().map(String::as_str).unwrap_or_default(),

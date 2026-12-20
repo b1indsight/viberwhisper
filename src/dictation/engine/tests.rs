@@ -451,7 +451,7 @@ async fn feedback_commits_only_confirmed_text_before_the_next_recording() {
     let (listener, settings) = listen().await;
     let server = tokio::spawn(async move {
         let mut socket = accept_session(&listener).await;
-        for turn in 0..3 {
+        for turn in 0..5 {
             let audio = format!("audio-{turn}");
             commit_segment(&mut socket, &audio).await;
             let event = expect_event(&mut socket, "response.create").await;
@@ -462,7 +462,10 @@ async fn feedback_commits_only_confirmed_text_before_the_next_recording() {
             if turn < 2 {
                 assert!(reference.ends_with("暂无历史参考资料。"));
             } else {
-                assert!(reference.contains("- \"用ViberWhisper。\""));
+                assert_eq!(
+                    reference.contains("- \"用ViberWhisper。\""),
+                    turn == 2 || turn == 4
+                );
                 assert!(reference.contains("\"维伯耳语\" → \"ViberWhisper\""));
             }
             let text = json!({"text":"用维伯耳语。", "context":"项目",
@@ -480,9 +483,13 @@ async fn feedback_commits_only_confirmed_text_before_the_next_recording() {
     timeout(
         Duration::from_secs(10),
         tokio::task::spawn_blocking(move || {
-            for turn in 0..3 {
+            for turn in 0..5 {
                 let id = SessionId(turn);
-                engine.start_session(id).unwrap();
+                let progress = Progress::new(|| {});
+                progress.set_destination(Some(if turn == 3 { 22 } else { 11 }));
+                engine
+                    .start_session_with_progress(id, Some(progress))
+                    .unwrap();
                 engine.on_chunk_ready(id, speech_frame());
                 let transcript = engine.finish_for_delivery(id).unwrap();
                 if turn == 0 {

@@ -7,10 +7,12 @@ use super::{
     UNKNOWN_CONTEXT,
     config::{LongTerm, MemoryConfig, TermKind},
     correction::{Correction, Decision, Prepared, Replacement},
+    progress::Scene,
     result::DictationResult,
 };
 
 const DAY: u64 = 86_400;
+const SCENE_SECONDS: u64 = 10 * 60;
 
 mod input;
 pub(crate) use input::{PromptInput, StablePrefix};
@@ -32,6 +34,9 @@ pub fn copy_memory(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
+    // Window identity is process-local and must never enter files or model input.
+    #[serde(skip)]
+    window: Option<u64>,
     pub recording: String,
     pub segment: usize,
     pub at: u64,
@@ -51,6 +56,7 @@ impl Observation {
         terms: Vec<LongTerm>,
     ) -> Self {
         Self {
+            window: None,
             recording: recording.into(),
             segment,
             at,
@@ -270,7 +276,7 @@ impl Memory {
     }
 
     pub fn snapshot(&self, now: u64) -> Snapshot {
-        self.prompt_input(&self.stable_prefix(), now).snapshot()
+        PromptInput::new(self.stable_prefix(), self.untrimmed_snapshot(now)).snapshot()
     }
 
     /// Reproduce the pre-layout-v4 budget policy when validating historical reports.
@@ -285,9 +291,28 @@ impl Memory {
         StablePrefix::new(Self::frozen(self.settings.clone()).legacy_snapshot(0))
     }
 
-    /// Fill the remaining prompt budget without changing the already declared prefix.
+    /// Headless trace replay has no native delivery target.
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn prompt_input(&self, stable: &StablePrefix, now: u64) -> PromptInput {
-        PromptInput::new(stable.clone(), self.untrimmed_snapshot(now))
+        self.scene_input(stable, now, Scene::Headless)
+    }
+
+    pub(super) fn scene_input(&self, stable: &StablePrefix, now: u64, scene: Scene) -> PromptInput {
+        PromptInput::new(stable.clone(), self.select_snapshot(now, Some(scene)))
+    }
+
+    /// Only the just-appended suffix belongs to the current recording.
+    pub(super) fn associate_window(&mut self, recording: &str, scene: Scene) {
+        if let Scene::Window(key) = scene {
+            for observation in self
+                .observations
+                .iter_mut()
+                .rev()
+                .take_while(|o| o.recording == recording)
+            {
+                observation.window = Some(key);
+            }
+        }
     }
 
     fn usable_corrections(&self) -> impl DoubleEndedIterator<Item = &Correction> {
@@ -301,6 +326,11 @@ impl Memory {
     }
 
     pub(super) fn untrimmed_snapshot(&self, now: u64) -> Snapshot {
+        self.select_snapshot(now, None)
+    }
+
+    // The HTTP cleanup snapshot and retained-state diagnostics have no Realtime filter.
+    fn select_snapshot(&self, now: u64, scene: Option<Scene>) -> Snapshot {
         if !self.settings.enabled {
             return Snapshot {
                 contexts: Vec::new(),
@@ -318,11 +348,33 @@ impl Memory {
                 labels.push(correction.context.clone());
             }
         }
+        // Filter before taking the three quotes so other windows cannot crowd them out.
+        let matches_scene = |o: &Observation| {
+            now.checked_sub(o.at).is_some_and(|age| age < SCENE_SECONDS)
+                && match scene {
+                    Some(Scene::Window(key)) => o.window == Some(key),
+                    Some(Scene::Headless) => true,
+                    Some(Scene::Unavailable) | None => false,
+                }
+        };
+        let active = self
+            .observations
+            .iter()
+            .rev()
+            .find(|o| o.context != UNKNOWN_CONTEXT && matches_scene(o))
+            .map(|o| &o.context);
+        if let Some(topic) = active
+            && !labels.contains(topic)
+        {
+            labels.push(topic.clone());
+        }
         for o in self
             .observations
             .iter()
             .rev()
             .filter(|o| now >= o.at && now - o.at < DAY)
+            // Other topics only need a slot if they supply candidates.
+            .filter(|o| scene.is_none() || !o.terms.is_empty())
         {
             if !labels.contains(&o.context) {
                 labels.push(o.context.clone());
@@ -366,6 +418,12 @@ impl Memory {
                 .collect();
             candidates.sort_by_key(|term| std::cmp::Reverse(term.supporting_recordings));
             candidates.truncate(16);
+            let history: Vec<_> = recent
+                .iter()
+                .filter(|o| scene.is_none() || (active == Some(&label) && matches_scene(o)))
+                .take(3)
+                .map(|o| o.text.chars().take(320).collect())
+                .collect();
             let context = Context {
                 id: label.clone(),
                 label: label.clone(),
@@ -385,11 +443,7 @@ impl Memory {
                     .take(16)
                     .map(|c| c.rule.clone())
                     .collect(),
-                history: recent
-                    .iter()
-                    .take(3)
-                    .map(|o| o.text.chars().take(320).collect())
-                    .collect(),
+                history,
             };
             snapshot.contexts.push(context);
         }

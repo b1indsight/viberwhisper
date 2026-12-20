@@ -1652,7 +1652,7 @@ mod tests {
         }];
         let checks = cases.cases[0].steps[0]
             .expect
-            .check(&empty, &segments, &empty, "使用 Codex");
+            .check(&segments, &empty, "使用 Codex");
         report.stt.endpoint = "ws://localhost/v1/realtime".into();
         report.stt.input_layout = Some(viberwhisper::development::INPUT_LAYOUT.into());
         report.realtime = Some(RealtimeReport {

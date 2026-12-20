@@ -10,7 +10,7 @@ use super::{
     config::DictationConfig,
     feedback::{PendingFeedback, Transcript, now, recording_id},
     memory::{Memory, PromptInput},
-    progress::Progress,
+    progress::{Progress, Scene},
     transport::{Connection, SegmentOutcome},
 };
 use crate::{
@@ -359,6 +359,7 @@ async fn worker(
                 feedback.finish(&mut memory, &recording.id, &shutdown),
             )
             .await;
+            memory.associate_window(&recording.id, recording.scene());
         }
     }
 }
@@ -515,6 +516,12 @@ impl Recording<'_> {
         Ok(())
     }
 
+    fn scene(&self) -> Scene {
+        self.progress
+            .as_ref()
+            .map_or(Scene::Headless, |(progress, _)| progress.scene())
+    }
+
     fn segment_input(&mut self, memory: &Memory) -> (PromptInput, u64) {
         #[cfg(any(test, feature = "dev-tools"))]
         let at = self
@@ -524,13 +531,10 @@ impl Recording<'_> {
             .unwrap_or_else(now);
         #[cfg(not(any(test, feature = "dev-tools")))]
         let at = now();
+        let scene = self.scene();
         let prefix = self.stable.get_or_insert_with(|| memory.stable_prefix());
-        (
-            memory
-                .prompt_input(prefix, at)
-                .for_segment(self.segment.len()),
-            at,
-        )
+        let input = memory.scene_input(prefix, at, scene);
+        (input.for_segment(self.segment.len()), at)
     }
 
     /// A missing or stale connection can be replaced before the first append.
@@ -660,6 +664,7 @@ impl Recording<'_> {
         }
         self.cleanup(socket).await?;
         memory.learn(&self.id, self.index, self.results.last().unwrap(), at);
+        memory.associate_window(&self.id, self.scene());
         Ok(())
     }
 }

@@ -175,3 +175,77 @@ fn confirmed_corrections_precede_unconfirmed_topics() {
         after.split_once("Changed").unwrap().0
     );
 }
+
+#[test]
+fn quotes_follow_the_latest_topic_in_the_matching_window_only() {
+    use crate::dictation::progress::Scene;
+
+    let mut memory = Memory::seeded(Default::default(), vec![], 0);
+    let mut add = |id: &str, window, topic, at| {
+        let result = crate::dictation::DictationResult::parse(
+            &json!({"text":id, "context":topic, "memory_candidates":[]}).to_string(),
+        )
+        .unwrap();
+        memory.learn(id, 0, &result, at);
+        memory.associate_window(id, Scene::Window(window));
+    };
+    add("old", 1, "project", 1);
+    add("first", 1, "project", 2);
+    add("second", 1, "project", 3);
+    add("other-topic", 1, "chat", 4);
+    add("third", 1, "project", 5);
+    // Newer records from a different window, even in the same topic, cannot
+    // displace the three most recent matching utterances.
+    add("private", 2, "project", 6);
+    add("elsewhere", 2, "chat", 7);
+    let prefix = memory.stable_prefix();
+    let quotes = |scene, at| {
+        memory
+            .scene_input(&prefix, at, scene)
+            .dynamic
+            .contexts
+            .into_iter()
+            .flat_map(|context| context.history)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(quotes(Scene::Window(1), 7), ["third", "second", "first"]);
+    assert_eq!(quotes(Scene::Window(2), 7), ["elsewhere"]);
+    assert_eq!(quotes(Scene::Headless, 7), ["elsewhere", "other-topic"]);
+    assert!(quotes(Scene::Unavailable, 7).is_empty());
+    assert!(quotes(Scene::Window(3), 7).is_empty());
+    assert!(quotes(Scene::Window(1), 0).is_empty());
+    assert_eq!(quotes(Scene::Window(1), 604), ["third"]);
+    assert!(quotes(Scene::Window(1), 605).is_empty());
+    assert!(
+        memory
+            .scene_input(&prefix, 7, Scene::Window(1))
+            .for_segment(23_999)
+            .dynamic
+            .contexts
+            .is_empty()
+    );
+    assert_eq!(memory.snapshot(7).contexts.len(), 2);
+}
+
+#[test]
+fn unavailable_scene_keeps_terms_but_does_not_recover_quotes_from_disk() {
+    use crate::dictation::progress::Scene;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.json");
+    let mut memory = Memory::load(Some(path.clone()), Default::default(), 1).unwrap();
+    let result = crate::dictation::DictationResult::parse(
+        r#"{"text":"use Orion","context":"project","memory_candidates":["Orion"]}"#,
+    )
+    .unwrap();
+    memory.learn("recording", 0, &result, 1);
+    memory.associate_window("recording", Scene::Window(42));
+    memory.save().unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("window"));
+    let restored = Memory::load(Some(path), Default::default(), 2).unwrap();
+    for scene in [Scene::Window(42), Scene::Unavailable] {
+        let input = restored.scene_input(&restored.stable_prefix(), 2, scene);
+        assert!(input.dynamic.history_is_empty());
+        assert_eq!(input.dynamic.contexts[0].candidates[0].term.text, "Orion");
+    }
+}

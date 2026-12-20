@@ -266,6 +266,10 @@ impl SessionOrchestrator {
         }
     }
 
+    pub(crate) fn is_realtime(&self) -> bool {
+        matches!(self.backend, SessionBackend::Realtime(_))
+    }
+
     pub(crate) fn new_realtime(
         settings: DictationConfig,
         key: Option<SecretValue>,

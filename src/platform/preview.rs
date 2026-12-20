@@ -35,10 +35,24 @@ pub(crate) struct PreviewEvent {
 
 pub(crate) type PreviewNotify = Box<dyn Fn(PreviewEvent)>;
 
+/// Opaque for this process only. Never send window titles to recognition or disk.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn scene_key(identity: impl std::hash::Hash) -> u64 {
+    use std::{
+        hash::{BuildHasher, RandomState},
+        sync::LazyLock,
+    };
+    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    KEYS.hash_one(identity)
+}
+
 /// A native destination stays on the worker that captured it. Validation must also
 /// run immediately before injection, after any platform focus-settling delay.
 pub(crate) trait DeliveryTarget {
     fn name(&self) -> String;
+    fn scene_key(&self) -> Option<u64> {
+        None
+    }
     fn preview_anchor(&self) -> Option<PreviewRect> {
         None
     }

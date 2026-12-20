@@ -85,7 +85,7 @@ includes captured pauses and excludes protocol padding: at 24 kHz, 47,999 sample
 48,000 are normal. Independently, segments below one second (24,000 source samples) omit all
 runtime history topics, candidates, corrections and sentences, while retaining the configured
 vocabulary. The second user message remains the empty-history placeholder so the task's third
-message still refers to audio. Exactly one second retains history; stored memory and learning
+message still refers to audio. Exactly one second permits eligible history; stored memory and learning
 are unchanged. No default content is loaded during selection.
 Full text and components are mutually exclusive instruction sources. Both present is a conflict;
 both absent requires configuration preparation. Full text alone, including an explicit empty string,
@@ -159,6 +159,20 @@ reference, inline dynamic-context text, committed audio item reference. It retai
 Below one second, the dynamic context is empty before request construction and trace capture;
 traces record the unpadded source sample count, and replay applies the same visibility policy.
 The prefix and runtime reference use natural-language topic and word lists.
+For desktop Realtime, the preview worker hashes the selected process, native window and
+nonempty title with a process-local random key. Only the hash crosses the worker boundary.
+Neither the title nor the hash enters recognition requests or memory files. During recording,
+working observations follow the selected target. Only successful confirmation associates
+the final observations with the delivery target for later recordings. Missing targets, empty
+titles and restarts cannot match previous quotes.
+
+Realtime selects the last observed topic in that window with observations less than ten
+minutes old. Up to three quotes from that topic and window qualify, newest first, each
+limited to 320 characters. The filter runs before quote truncation and budget trimming.
+Configured and correction topics retain priority, followed by the matching topic, then
+recent topics with candidates. Candidate counts use the full 24-hour retention period
+across windows. The HTTP cleanup snapshot is unchanged.
+
 Only the rendered history is reordered. Topics with confirmed corrections come first.
 Within each group, topics with more candidates supported by at least two distinct recordings
 come first, with topic ID breaking ties. Within a topic, candidates supported

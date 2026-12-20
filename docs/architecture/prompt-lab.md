@@ -173,8 +173,14 @@ shape as long-term terms). Seed recording names cannot begin with `sample:`. Fut
 invalid fields, excessive memory counts and initial snapshots over the production budget are rejected
 before networking. Validation checks that production initialization retains every seed observation;
 observations aged 24 hours or more are rejected, using production retention rather than copied rules.
-Production snapshot limits still expose the newest three histories per context.
+Retained memory snapshots still expose the newest three histories per context.
+Ordinary and seeded Realtime runs have no native window. They treat the run as a single
+destination and select the most recent eligible topic, quoting up to three observations
+less than ten minutes old from that topic. This tests topic changes and expiry. Desktop
+window isolation is covered separately in client tests.
 
+The `input` assertions check the first segment's transmitted snapshot, or an empty
+snapshot if no segment was recorded. The `memory` assertions check retained state after the step.
 Both `input` and `memory` accept `contexts_present/absent`, `terms_present/absent` and
 `history_present/absent`. History and `forbidden_text` use exact substring matching. Term assertions
 match context, kind and text; an optional `supporting_recordings` requires a short-term candidate with
@@ -211,8 +217,8 @@ trace. Readers preflight versions before deserializing nested assertions, so old
 policy-v1/v2/v3/v4 reports fail with migration/rerun guidance instead of being rescored under the new
 rules. Cross-policy comparisons are rejected before networking; migrate the cases and rerun the
 baseline to compare with policy v6. Policy v5 reports remain readable. All new Realtime evaluations,
-including ordinary runs without scenarios, record `stt.input_layout=stable-prefix-dynamic-audio-v4`.
-This identity covers stability ordering, history's quoted records and reference-ending boundary as well
+including ordinary runs without scenarios, record `stt.input_layout=stable-prefix-dynamic-audio-v5`.
+This identity covers scene selection, stability ordering, quoted records and the reference boundary as well
 as input order and omission of runtime history below one second. Segment traces include the
 captured 24 kHz sample count before padding; replay recomputes history visibility from that count,
 without clearing stored memory or configured vocabulary. Earlier layouts or reference formats
