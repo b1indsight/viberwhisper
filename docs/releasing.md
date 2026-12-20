@@ -59,7 +59,7 @@ cargo test --locked
 cargo clippy --locked -- -D warnings
 ```
 
-Submit this through a normal PR against `master`. The existing CI runs a lightweight package
+Submit this through a normal PR against the default branch. The existing CI runs a lightweight package
 contract check: locked Cargo metadata, stable/MSI-compatible version rules, required release inputs,
 required distribution-guidance markers, and plist/WiX XML syntax. Focused fixtures also confirm
 that each missing guidance category is rejected. Run these locally with
@@ -156,12 +156,13 @@ automatically uploaded; workflow artifact uploads contain packages, not testers'
 
 ## 3. Create the Release Tag
 
-After the version PR is merged, fetch the latest remote state and identify the exact `master`
-commit to release:
+After the version PR is merged, fetch the latest remote state and identify the exact commit
+to release from the default branch:
 
 ```bash
 jj git fetch --remote origin
-jj log -r master@origin -n 1
+default_branch="$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name)"
+jj log -r "${default_branch}@origin" -n 1
 ```
 
 Before the first release, create an active GitHub tag ruleset targeting `v*` with **Restrict
@@ -185,7 +186,7 @@ Create one annotated tag whose name exactly matches `v` plus the Cargo version, 
 tag. Replace the example version and commit with the reviewed values:
 
 ```bash
-git tag -a v0.1.0 <master-commit-sha> -m "ViberWhisper v0.1.0"
+git tag -a v0.1.0 <reviewed-commit-sha> -m "ViberWhisper v0.1.0"
 git push origin refs/tags/v0.1.0
 ```
 
@@ -195,7 +196,7 @@ Preflight rejects the tag before packaging when:
 
 - it differs from `v<package.version>`;
 - `Cargo.toml` and `Cargo.lock` disagree;
-- its target is not contained in `origin/master`;
+- its target is not contained in the remote default branch;
 - a GitHub Release already exists for the tag.
 
 Never force-move a release tag.
