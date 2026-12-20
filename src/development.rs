@@ -9,7 +9,7 @@ pub use crate::core::{
     config::{ConfigDocument, ConfigStore, SecretValue, config_dir},
     listener::ListenerConfig,
     orchestrator::{SessionError, SessionOrchestrator},
-    recognition::{RecognitionConfig, finish_transcription},
+    recognition::{RecognitionConfig, finish_transcription, memory_path},
 };
 pub use crate::dictation::{
     DictationResult, INPUT_LAYOUT, MemorySeed, OfflineDictation, Progress, RealtimeEvaluator,

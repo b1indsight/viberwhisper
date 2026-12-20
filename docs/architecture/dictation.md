@@ -27,14 +27,18 @@ Realtime is disabled by default. An omitted URL resolves to
   Delivery uses the returned final text; no separate verbatim transcript is requested.
 - `feedback`: a single-use confirmation capability; dropping it discards learning, successful
   delivery submits edited text without waiting for persistence; the serial worker commits it before its next job.
-  Normal shutdown closes pending feedback, drains accepted text and joins the worker before returning.
+  HTTP and Realtime use `PendingFeedback::finish` to close the receiver on shutdown, drain any
+  accepted edit and persist it before the worker exits. Realtime also services socket heartbeats
+  while waiting for the user.
   After the worker returns, `Runtime::shutdown_background` prevents outstanding blocking DNS
   tasks from delaying runtime teardown; it runs after feedback handling and persistence.
 - `correction`: bounded grapheme alignment, whole-candidate feedback, reversible context-scoped
   single-pass replacement and word boundaries. Source, shown and confirmed text remain distinct.
 - `memory`: 24-hour observations with provenance and independent-recording support counts; bounded
   per-topic recent history, candidate retrieval, persistent user corrections and user-configured
-  terms; one writer and atomic storage.
+  terms, one writer and atomic storage. `Memory::load_or_ephemeral` protects unreadable files
+  and unknown schemas by detaching the source path. A missing file can still be created on save.
+  Evaluation saves its copy to a separate destination.
 - `learning`: HTTP cleanup's serial memory owner, reusing the same snapshot, result validation,
   reversible preview and confirmation APIs without connecting to Realtime. The selected desktop
   recognition path owns the single writer; both paths use `dictation.memory` and the same schema-2

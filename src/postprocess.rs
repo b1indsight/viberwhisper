@@ -179,10 +179,41 @@ impl PostProcessor {
     }
 }
 
+/// Desktop and conversion tolerate cleanup failures. Setup propagates them for diagnosis.
+pub(crate) fn cleanup_or_original(
+    raw: String,
+    cleanup: impl FnOnce(&str) -> Result<Transcript, PostProcessError>,
+) -> Option<Transcript> {
+    if raw.trim().is_empty() {
+        tracing::info!("Transcription returned empty text");
+        return None;
+    }
+    match cleanup(&raw) {
+        Ok(processed) if !processed.text.trim().is_empty() => return Some(processed),
+        Ok(_) => warn!("Post-processing returned empty text, using original STT text"),
+        Err(error) => warn!(%error, "Post-processing failed, using original STT text"),
+    }
+    Some(raw.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::config::SecretSource;
+
+    #[test]
+    fn shared_cleanup_skips_blank_input_and_preserves_the_original_on_failure() {
+        assert!(cleanup_or_original(" 　\n".into(), |_| panic!("unexpected cleanup")).is_none());
+        for result in [
+            Ok(String::from("　 ").into()),
+            Err(PostProcessError::EmptyContent),
+        ] {
+            let raw = "  原文  ";
+            let fallback = cleanup_or_original(raw.into(), |_| result).unwrap();
+            assert_eq!(fallback.text, raw);
+            assert!(fallback.confirmation.is_none());
+        }
+    }
 
     #[test]
     fn test_noop_process_text() {

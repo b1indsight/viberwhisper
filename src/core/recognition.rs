@@ -5,14 +5,19 @@ use super::{
 };
 use crate::{
     audio::recorder::InputFault,
-    dictation::{Confirmation, Transcript, config::DictationConfig},
-    postprocess::PostProcessor,
-    transcriber::{ApiTranscriber, TranscribeError, TranscriberConfig},
+    dictation::{Confirmation, OfflineDictation, Transcript, config::DictationConfig},
+    postprocess::{PostProcessConfig, PostProcessor},
+    transcriber::{ApiTranscriber, TranscribeError, Transcriber, TranscriberConfig},
 };
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, warn};
+
+/// Both desktop recognition modes and evaluation read the same personal memory file.
+pub fn memory_path() -> Option<PathBuf> {
+    super::config::config_dir().map(|path| path.join("dictation-memory.json"))
+}
 
 #[derive(Debug)]
 pub enum RecognitionConfig {
@@ -27,7 +32,47 @@ pub enum RecognitionConfig {
     },
 }
 
+pub(crate) enum OfflineRecognizer {
+    Http(Box<ApiTranscriber>),
+    Realtime(Box<OfflineDictation>),
+}
+
+impl OfflineRecognizer {
+    pub(crate) fn transcriber(&self) -> &dyn Transcriber {
+        match self {
+            Self::Http(api) => api.as_ref(),
+            Self::Realtime(offline) => offline.as_ref(),
+        }
+    }
+}
+
 impl RecognitionConfig {
+    pub(crate) fn cleanup(&self, document: &ConfigDocument) -> Result<PostProcessConfig> {
+        match self {
+            Self::Http { .. } => PostProcessConfig::from_config(document),
+            Self::Realtime { .. } => Ok(PostProcessConfig::Disabled),
+        }
+    }
+
+    /// Setup verifies individual chunks. File conversion keeps a continuous Realtime stream.
+    pub(crate) fn build_offline(self) -> Result<OfflineRecognizer> {
+        Ok(match self {
+            Self::Http { transcriber, .. } => {
+                OfflineRecognizer::Http(Box::new(ApiTranscriber::new(transcriber)?))
+            }
+            Self::Realtime {
+                mut settings,
+                key,
+                language,
+            } => {
+                settings.memory.enabled = false;
+                OfflineRecognizer::Realtime(Box::new(OfflineDictation::new(
+                    settings, key, language,
+                )?))
+            }
+        })
+    }
+
     pub(crate) fn from_config(document: &ConfigDocument, raw_capture: bool) -> Result<Self> {
         if document.dictation.enabled && !raw_capture {
             document.dictation.validate()?;
@@ -58,8 +103,7 @@ impl RecognitionConfig {
     }
 
     pub(crate) fn build(self) -> Result<SessionOrchestrator> {
-        let path = super::config::config_dir().map(|p| p.join("dictation-memory.json"));
-        self.build_with_memory_path(path)
+        self.build_with_memory_path(memory_path())
     }
 
     /// File evaluation supplies isolated storage; desktop keeps its discovered path.
@@ -141,25 +185,11 @@ pub fn finish_transcription(
     };
     let prepared = match result {
         Ok(stt_text) => {
-            if stt_text.trim().is_empty() {
-                info!("Transcription returned empty text");
-                return None;
-            }
-            let text = match post_processor.process_for_delivery(&stt_text) {
-                Ok(processed) if !processed.text.trim().is_empty() => {
-                    confirmation = processed.confirmation.or(confirmation);
-                    processed.text
-                }
-                Ok(_) => {
-                    warn!("Post-processing returned empty text, using original STT text");
-                    stt_text
-                }
-                Err(error) => {
-                    warn!(error = %error, "Post-processing failed, using original STT text");
-                    stt_text
-                }
-            };
-            Some((text, None))
+            let processed = crate::postprocess::cleanup_or_original(stt_text, |text| {
+                post_processor.process_for_delivery(text)
+            })?;
+            confirmation = processed.confirmation.or(confirmation);
+            Some((processed.text, None))
         }
         Err(SessionError::NoChunks | SessionError::Cancelled) => None,
         Err(SessionError::RecognitionFailure(error)) => {
