@@ -3,7 +3,6 @@
 use std::{
     path::PathBuf,
     sync::{Mutex, mpsc},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -12,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     config::MemoryConfig,
-    feedback::{Confirmation, Transcript},
+    feedback::{PendingFeedback, Transcript, now, recording_id},
     memory::{Memory, Snapshot},
     result::DictationResult,
 };
@@ -91,11 +90,7 @@ async fn worker(
     mut receiver: async_mpsc::Receiver<Command>,
     stop: CancellationToken,
 ) {
-    // Match engine::worker recovery: never overwrite damaged or unknown-version storage.
-    let mut memory = Memory::load(path, settings.clone(), now()).unwrap_or_else(|error| {
-        tracing::warn!(%error, "Cleanup memory unavailable; using ephemeral memory without overwriting the file");
-        Memory::load(None, settings, now()).expect("empty memory")
-    });
+    let mut memory = Memory::load_or_ephemeral(path, settings, now());
     loop {
         let command = tokio::select! {
             biased;
@@ -108,46 +103,15 @@ async fn worker(
             }
             Some(Command::Prepare(result, reply)) => {
                 let prepared = memory.prepare(vec![result], language.clone());
-                let (confirmation, mut feedback) = Confirmation::channel();
-                let _ = reply.send(Transcript {
-                    text: prepared.text.clone(),
-                    confirmation: Some(confirmation),
-                });
-                let text = tokio::select! {
-                    biased;
-                    text = &mut feedback => text.ok(),
-                    _ = stop.cancelled() => {
-                        // As in engine::worker, close before draining so a racing
-                        // successful send is persisted, while an open preview cannot block exit.
-                        feedback.close();
-                        feedback.try_recv().ok()
-                    }
-                };
-                if let Some(text) = text {
-                    let recording = format!(
-                        "http-{}-{}",
-                        std::process::id(),
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                    );
-                    memory.confirm(&recording, &prepared, &text, now());
-                    if let Err(error) = memory.save() {
-                        tracing::warn!(%error, "Could not save confirmed cleanup memory");
-                    }
-                }
+                let (transcript, feedback) = PendingFeedback::new(prepared);
+                let _ = reply.send(transcript);
+                feedback
+                    .finish(&mut memory, &recording_id("http-"), &stop)
+                    .await;
             }
             None => break,
         }
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

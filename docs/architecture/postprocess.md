@@ -98,7 +98,10 @@ See [the shared response contract](dictation.md) for Unicode matching and limits
 HTTP cleanup processes a whole
 merged transcript without Realtime's per-segment 16 KiB text / 64 KiB JSON budgets; the Realtime
 parser retains both limits. Invalid optional metadata is discarded independently; invalid JSON,
-empty text or request failures return an error and the listener/CLI keeps the original STT.
+empty text or request failures return an error. Desktop delivery and CLI conversion use
+`cleanup_or_original` to skip whitespace-only input and preserve the exact original STT on errors
+or blank output. Desktop delivery keeps confirmation metadata. Setup reports errors directly
+so users can diagnose service configuration.
 JSON is never injected as fallback text. Preparation updates old prompt configuration to the current
 protocol without rewriting stored memory; lab candidates must still follow the response contract.
 

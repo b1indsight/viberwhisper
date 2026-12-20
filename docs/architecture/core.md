@@ -87,11 +87,19 @@ HTTP protocol and empty-model errors are left to the request layer. Hotkey const
 named keys and rejects unsupported or conflicting bindings.
 
 Workflow settings are assembled in `core`. `core::listener::RecordingConfig` combines hotkeys,
-audio, orchestrator, and STT settings for raw dataset capture. `ListenerConfig` adds cleanup
-for normal delivery and setup verification. Offline `ConvertConfig` combines STT, cleanup,
-and merge language; WAV chunk limits remain audio-owned constants. Ordinary prompt-lab evaluation
-builds desktop recognition settings from an isolated saved configuration; audio candidates are
-written and reloaded before these settings or services are constructed.
+audio and recognition settings for raw dataset capture. `ListenerConfig` adds cleanup for normal
+delivery and setup verification. Offline `ConvertConfig` combines recognition, cleanup and merge
+language. WAV chunk limits remain audio-owned constants. Prompt-lab evaluation builds desktop
+recognition settings from an isolated saved configuration after writing and reloading candidates.
+
+### Recognition responsibility audit
+
+| Previously duplicated policy | Shared owner | Workflow-specific behavior |
+|---|---|---|
+| Selecting HTTP or Realtime and building offline clients | [RecognitionConfig](../../src/core/recognition.rs) | Setup reuses resolved listener settings for individual chunks. Conversion removes personal vocabulary before validation and resamples continuously across Realtime file chunks. |
+| Recovering from unreadable or incompatible memory | [Memory::load_or_ephemeral](../../src/dictation/memory.rs) | Desktop workers detach the damaged source. Evaluation can save its own isolated copy. |
+| Draining confirmed edits and saving before shutdown | [PendingFeedback::finish](../../src/dictation/feedback.rs) | Realtime services socket heartbeats during editing. HTTP waits locally. |
+| Handling blank input, blank cleanup output and cleanup errors | [cleanup_or_original](../../src/postprocess.rs) | Desktop retains confirmation metadata. CLI produces plain text. Setup propagates service errors for diagnosis. |
 
 Constructors propagate ordinary errors with `?`; there is no separate validation pass or
 configuration-wide issue collection. The CLI's `config check` command builds a `ListenerConfig`

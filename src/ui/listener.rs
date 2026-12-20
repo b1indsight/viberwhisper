@@ -58,7 +58,7 @@ pub(crate) fn run_with_config(config: ListenerConfig) -> Result<()> {
     let post_processor = PostProcessor::new_desktop(
         config.post_process,
         config.memory,
-        crate::core::config::config_dir().map(|path| path.join("dictation-memory.json")),
+        crate::core::recognition::memory_path(),
         config.language,
     )?;
     run_with_mode(config.recording, ListenerMode::Delivery(post_processor))

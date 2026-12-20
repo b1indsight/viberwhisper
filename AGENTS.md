@@ -69,7 +69,7 @@ jj new                                    # Start a fresh child change after fin
 jj bookmark set feat/my-change -r @       # Point a bookmark at the current change
 jj git fetch --remote origin              # Sync remote refs before push
 jj git push --remote origin --bookmark feat/my-change  # Push the bookmark to GitHub
-gh pr create --base master --head feat/my-change  # Open a GitHub PR for review
+gh pr create --head feat/my-change  # Open a GitHub PR for review
 ```
 
 ### Packaging Commands
@@ -185,4 +185,4 @@ changelog                    — Project changelog
 
 ## Code Changes
 
-All code changes must be submitted through a GitHub pull request against `master`.
+All code changes must be submitted through a GitHub pull request against the repository’s default branch.

@@ -52,13 +52,10 @@ pub struct ListenerConfig {
 
 impl ListenerConfig {
     pub fn from_config(document: &ConfigDocument) -> Result<Self> {
+        let recording = RecordingConfig::build(document, false)?;
         Ok(Self {
-            recording: RecordingConfig::build(document, false)?,
-            post_process: if document.dictation.enabled {
-                PostProcessConfig::Disabled
-            } else {
-                PostProcessConfig::from_config(document)?
-            },
+            post_process: recording.recognition.cleanup(document)?,
+            recording,
             memory: document.dictation.memory.clone(),
             language: document.transcription.language.clone(),
         })

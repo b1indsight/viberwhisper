@@ -2,14 +2,13 @@ use anyhow::{Result, ensure};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc as async_mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     config::DictationConfig,
-    feedback::{Confirmation, Transcript},
+    feedback::{PendingFeedback, Transcript, now, recording_id},
     memory::Memory,
     progress::Progress,
     transport::{Connection, SegmentOutcome},
@@ -57,10 +56,7 @@ impl DictationWorker {
         language: Option<String>,
     ) -> Result<Self> {
         settings.validate()?;
-        let memory = Memory::load(memory_path, settings.memory.clone(), now()).unwrap_or_else(|e| {
-            tracing::warn!(error=%e, "Dictation memory unavailable; using ephemeral memory without overwriting the file");
-            Memory::load(None, settings.memory.clone(), now()).expect("empty memory")
-        });
+        let memory = Memory::load_or_ephemeral(memory_path, settings.memory.clone(), now());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -204,13 +200,6 @@ fn realtime_error(error: anyhow::Error) -> TranscribeError {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 /// Service heartbeats while waiting for local work. A dead idle socket can
 /// be discarded without interrupting the wait or replaying any audio.
 async fn while_idle<T>(connection: &mut Option<Connection>, wait: impl Future<Output = T>) -> T {
@@ -299,13 +288,9 @@ async fn worker(
             Ok(()) if !job.cancelled.is_cancelled() && recording.segment_errors.is_empty() => {
                 let prepared =
                     memory.prepare(std::mem::take(&mut recording.results), language.clone());
-                let (confirmation, receiver) = Confirmation::channel();
-                let text = prepared.text.clone();
-                pending = Some((prepared, receiver));
-                Ok(Transcript {
-                    text,
-                    confirmation: Some(confirmation),
-                })
+                let (transcript, feedback) = PendingFeedback::new(prepared);
+                pending = Some(feedback);
+                Ok(transcript)
             }
             Ok(()) if !job.cancelled.is_cancelled() => {
                 let errors = std::mem::take(&mut recording.segment_errors);
@@ -367,25 +352,13 @@ async fn worker(
             }
         };
         let _ = job.result.send(result);
-        if let Some((prepared, mut receiver)) = pending {
-            // Keep answering control traffic while the user edits, without accepting
-            // another recording until this result has been confirmed or discarded.
-            let feedback = tokio::select! {
-                biased;
-                feedback = while_idle(&mut connection, &mut receiver) => feedback.ok(),
-                _ = shutdown.cancelled() => {
-                    // Close first: a sender racing shutdown either fails or leaves
-                    // a value that must be persisted before this thread is joined.
-                    receiver.close();
-                    receiver.try_recv().ok()
-                }
-            };
-            if let Some(feedback) = feedback {
-                memory.confirm(&recording.id, &prepared, &feedback, now());
-                if let Err(error) = memory.save() {
-                    tracing::warn!(%error, "Could not save confirmed dictation memory");
-                }
-            }
+        if let Some(feedback) = pending {
+            // Keep servicing heartbeats while the user edits.
+            while_idle(
+                &mut connection,
+                feedback.finish(&mut memory, &recording.id, &shutdown),
+            )
+            .await;
         }
     }
 }
@@ -416,14 +389,7 @@ impl Recording<'_> {
         })
         .expect("valid Realtime PCM format") as usize;
         Self {
-            id: format!(
-                "{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ),
+            id: recording_id(""),
             resampler: None,
             segmenter: Segmenter::new(24_000, limit, mode),
             segment: Vec::new(),

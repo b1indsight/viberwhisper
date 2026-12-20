@@ -24,10 +24,7 @@ pub fn copy_memory(
     settings: MemoryConfig,
     at: u64,
 ) -> Result<()> {
-    let mut memory = Memory::load(source, settings.clone(), at).unwrap_or_else(|error| {
-        tracing::warn!(%error, "Evaluation memory unavailable; using ephemeral memory without overwriting the source");
-        Memory::load(None, settings, at).expect("empty memory")
-    });
+    let mut memory = Memory::load_or_ephemeral(source, settings, at);
     memory.path = Some(destination);
     memory.save()
 }
@@ -147,6 +144,18 @@ pub(super) struct Memory {
 }
 
 impl Memory {
+    /// Never write back to a file we could not read or whose schema is unknown.
+    pub(super) fn load_or_ephemeral(
+        path: Option<PathBuf>,
+        settings: MemoryConfig,
+        at: u64,
+    ) -> Self {
+        Self::load(path, settings.clone(), at).unwrap_or_else(|error| {
+            tracing::warn!(%error, "Memory unavailable; continuing without persistent storage");
+            Self::load(None, settings, at).expect("empty memory")
+        })
+    }
+
     pub fn load(path: Option<PathBuf>, settings: MemoryConfig, now: u64) -> Result<Self> {
         let path = path.filter(|_| settings.enabled);
         let mut observations = Vec::new();

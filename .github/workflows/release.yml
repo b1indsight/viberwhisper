@@ -75,6 +75,7 @@ jobs:
         id: metadata
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PUBLISH_REQUESTED: ${{ inputs.publish }}
         shell: bash
         run: |
@@ -88,8 +89,8 @@ jobs:
               echo "Publishing requires dispatching from release tag ${tag}; got ${GITHUB_REF}." >&2
               exit 1
             fi
-            if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/master; then
-              echo "Tagged commit ${GITHUB_SHA} is not contained in origin/master." >&2
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+              echo "Tagged commit ${GITHUB_SHA} is not contained in origin/${DEFAULT_BRANCH}." >&2
               exit 1
             fi
             release_lookup="$(mktemp)"

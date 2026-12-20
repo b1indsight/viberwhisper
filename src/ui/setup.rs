@@ -26,7 +26,6 @@ use crate::core::config::{
 use crate::core::listener::ListenerConfig;
 use crate::postprocess::PostProcessor;
 use crate::session::SessionId;
-use crate::transcriber::ApiTranscriber;
 use crate::{audio, text};
 
 const TITLE: &str = "ViberWhisper 设置";
@@ -298,26 +297,12 @@ impl SetupVerifier for NativeVerifier {
         _ui: &mut dyn SetupUi,
     ) -> Result<VerificationResult, String> {
         let config = ListenerConfig::from_config(document).map_err(|error| format!("{error:#}"))?;
-        let transcriber: Box<dyn crate::transcriber::Transcriber> = if document.dictation.enabled {
-            let mut settings = document.dictation.clone();
-            settings.memory.enabled = false;
-            Box::new(
-                crate::dictation::OfflineDictation::new(
-                    settings,
-                    document.dictation_key(),
-                    document.transcription.language.clone(),
-                )
-                .map_err(|error| error.to_string())?,
-            )
-        } else {
-            Box::new(
-                ApiTranscriber::new(
-                    crate::transcriber::TranscriberConfig::from_config(document)
-                        .map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| error.to_string())?,
-            )
-        };
+        let recognizer = config
+            .recording
+            .recognition
+            .build_offline()
+            .map_err(|error| error.to_string())?;
+        let transcriber = recognizer.transcriber();
         let post_processor = PostProcessor::new(config.post_process);
         let mut recorder = AudioRecorder::with_config(&config.recording.audio, |_| {});
         let session_id = SessionId(1);
@@ -380,7 +365,7 @@ impl SetupVerifier for NativeVerifier {
                     .map_err(|error| error.to_string())?,
             );
         }
-        let raw = text::merge_texts(&texts, document.transcription.language.clone());
+        let raw = text::merge_texts(&texts, config.language);
         if raw.trim().is_empty() {
             return Err("转写服务返回了空文本".to_string());
         }

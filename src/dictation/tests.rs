@@ -552,3 +552,19 @@ fn realtime_settings_ignore_unused_http_and_cleanup_settings() {
         crate::postprocess::PostProcessConfig::Disabled
     ));
 }
+
+#[test]
+fn recovery_never_overwrites_unreadable_or_future_memory() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    for contents in ["{", r#"{"schema_version":99,"observations":[]}"#] {
+        std::fs::write(&path, contents).unwrap();
+        let memory = Memory::load_or_ephemeral(Some(path.clone()), MemoryConfig::default(), 1);
+        memory.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+    std::fs::remove_file(&path).unwrap();
+    let memory = Memory::load_or_ephemeral(Some(path.clone()), MemoryConfig::default(), 1);
+    memory.save().unwrap();
+    assert!(path.exists());
+}

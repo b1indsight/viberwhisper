@@ -11,7 +11,7 @@ use crate::{
     DatasetStore, EvaluationReport, EvaluationRequest, PromptLabCapture, ProperNounAnnotation,
     ReferenceStatus, RunStatus, SttSnapshot, Thresholds, apply_review, evaluate,
 };
-use viberwhisper::development::{ConfigDocument, ConfigStore, config_dir};
+use viberwhisper::development::{ConfigDocument, ConfigStore, memory_path};
 
 fn load_config() -> Result<ConfigDocument> {
     ConfigStore::discover()?
@@ -124,7 +124,7 @@ fn evaluate_command(command: EvaluateCommand) -> Result<()> {
             },
         )?
     } else {
-        let source = config_dir().map(|path| path.join("dictation-memory.json"));
+        let source = memory_path();
         let runner = crate::production::Runner::new(&document, prompt, source)?;
         crate::evaluate_production(
             &dataset,
