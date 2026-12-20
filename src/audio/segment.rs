@@ -26,6 +26,8 @@ pub(crate) struct Cut {
     pub(crate) reason: CutReason,
     /// None requires the existing whole-segment gate; never means proven silence.
     pub(crate) speech: Option<bool>,
+    /// Source samples in positive VAD frames wholly within this segment.
+    pub(crate) speech_samples: usize,
 }
 
 /// One recording's counters and bounded analysis residual, independent of transport packets.
@@ -38,7 +40,9 @@ pub(crate) struct Segmenter {
     step_samples: usize,
     step: Vec<i16>,
     detector: Option<StreamingVad>,
-    speech_seen: bool,
+    mode: Segmentation,
+    measure_duration: bool,
+    speech_samples: usize,
     ambiguous_speech: bool,
     quiet_frames: usize,
 }
@@ -46,16 +50,12 @@ pub(crate) struct Segmenter {
 impl Segmenter {
     pub(crate) fn new(rate: u32, max_samples: usize, mode: Segmentation) -> Self {
         assert!(max_samples > 0);
-        let detector = if mode == Segmentation::PauseAware {
-            match StreamingVad::new(rate) {
-                Ok(detector) => Some(detector),
-                Err(error) => {
-                    tracing::warn!(%error, "Endpoint detection unavailable; using fixed segments");
-                    None
-                }
+        let detector = match StreamingVad::new(rate) {
+            Ok(detector) => Some(detector),
+            Err(error) => {
+                tracing::warn!(%error, "Endpoint detection unavailable; using fixed segments");
+                None
             }
-        } else {
-            None
         };
         Self {
             rate,
@@ -66,10 +66,18 @@ impl Segmenter {
             step_samples: (rate as usize / 50).max(1),
             step: Vec::new(),
             detector,
-            speech_seen: false,
+            mode,
+            measure_duration: false,
+            speech_samples: 0,
             ambiguous_speech: false,
             quiet_frames: 0,
         }
+    }
+
+    /// Realtime needs an exact count at close. HTTP only needs speech presence.
+    pub(crate) fn with_speech_duration(mut self) -> Self {
+        self.measure_duration = true;
+        self
     }
 
     /// Return strictly increasing cut offsets; consumers retain every contiguous source slice.
@@ -97,36 +105,21 @@ impl Segmenter {
                 let result = analyze(self.detector.as_mut().unwrap(), &self.step);
                 self.step.clear();
                 match result {
-                    Ok(scores) => {
-                        for score in scores {
-                            if score.source_end <= self.segment_start {
-                                continue;
-                            }
-                            if score.source_start < self.segment_start {
-                                self.ambiguous_speech |= score.probability >= SPEECH_THRESHOLD;
-                                continue;
-                            }
-                            if score.probability >= SPEECH_THRESHOLD {
-                                self.speech_seen = true;
-                                self.quiet_frames = 0;
-                            } else if self.speech_seen {
-                                self.quiet_frames += 1;
-                            }
-                        }
-                    }
+                    Ok(scores) => self.observe(scores),
                     Err(error) => {
                         tracing::warn!(%error, "Endpoint detection failed; using fixed segments for this recording");
                         self.detector = None;
-                        self.speech_seen = false;
+                        // Keep evidence already used by an in-flight upload.
                         self.quiet_frames = 0;
                     }
                 }
             }
             let reason = if self.open_samples == self.max_samples {
                 Some(CutReason::Limit)
-            } else if self.step.is_empty()
+            } else if self.mode == Segmentation::PauseAware
+                && self.step.is_empty()
                 && self.open_samples >= self.rate as usize * MIN_PAUSE_SEGMENT_SECS
-                && self.speech_seen
+                && self.speech_samples > 0
                 && self.quiet_frames >= PAUSE_FRAMES
             {
                 Some(CutReason::Pause)
@@ -140,9 +133,31 @@ impl Segmenter {
         cuts
     }
 
+    fn observe(&mut self, scores: Vec<FrameScore>) {
+        for score in scores {
+            if score.source_end <= self.segment_start {
+                continue;
+            }
+            if score.source_start < self.segment_start {
+                self.ambiguous_speech |= score.probability >= SPEECH_THRESHOLD;
+                continue;
+            }
+            if score.probability >= SPEECH_THRESHOLD {
+                self.speech_samples += (score.source_end - score.source_start) as usize;
+                self.quiet_frames = 0;
+            } else if self.speech_samples > 0 {
+                self.quiet_frames += 1;
+            }
+        }
+    }
+
     /// Only settled frames wholly inside the current segment can open a live upload.
-    pub(crate) fn open_segment_has_speech(&self) -> bool {
-        self.speech_seen
+    pub(crate) fn open_speech_samples(&self) -> usize {
+        // Fixed/offline recordings must pass the whole-segment gate before upload.
+        match self.mode {
+            Segmentation::PauseAware => self.speech_samples,
+            Segmentation::Fixed => 0,
+        }
     }
 
     /// Close a nonempty tail once. Its offset is zero because finish consumes no packet.
@@ -154,57 +169,52 @@ impl Segmenter {
 
     fn close(&mut self, offset: usize, reason: CutReason) -> Cut {
         let speech = self.speech_evidence();
+        let speech_samples = self.speech_samples;
         self.open_samples = 0;
         self.segment_start = self.source_samples;
-        self.speech_seen = false;
+        self.speech_samples = 0;
         self.ambiguous_speech = false;
         self.quiet_frames = 0;
         Cut {
             offset,
             reason,
             speech,
+            speech_samples,
         }
     }
 
-    /// Known speech short-circuits the existence gate; only unfinished frames need inference.
-    fn speech_evidence(&self) -> Option<bool> {
+    /// Include unfinished frames even when speech was already detected. Previewing
+    /// copies the recurrent state, so the next segment still sees continuous audio.
+    fn speech_evidence(&mut self) -> Option<bool> {
         let detector = self.detector.as_ref()?;
         if self.open_samples < super::vad::frame_samples(self.rate) {
-            // A short tail needs independent inference with zero padding.
             return None;
         }
-        if self.speech_seen {
-            tracing::debug!(
-                gate_path = "reuse",
-                samples = self.open_samples,
-                "Segment contains speech"
-            );
+        if !self.measure_duration && self.speech_samples > 0 {
             return Some(true);
         }
-        let scores = match detector.preview_tail(&self.step) {
-            Ok(scores) => scores,
+        match detector.preview_tail(&self.step) {
+            Ok(scores) => self.observe(scores),
             Err(error) => {
-                tracing::warn!(%error, "Tail detection failed; using whole-segment gate");
-                return None;
+                tracing::warn!(%error, "Tail detection failed");
+                if self.speech_samples == 0 {
+                    return None;
+                }
             }
-        };
-        tracing::debug!(
-            gate_path = "tail",
-            frames = scores.len(),
-            samples = self.open_samples,
-            "Checking segment tail"
-        );
-        let mut ambiguous = self.ambiguous_speech;
-        for score in scores {
-            if score.source_end <= self.segment_start || score.probability < SPEECH_THRESHOLD {
-                continue;
-            }
-            if score.source_start >= self.segment_start {
-                return Some(true);
-            }
-            ambiguous = true;
         }
-        (!ambiguous).then_some(false)
+        tracing::debug!(
+            samples = self.open_samples,
+            speech_samples = self.speech_samples,
+            "Segment speech analysis"
+        );
+        // Fixed boundaries still use the independent whole-segment upload gate.
+        if self.mode == Segmentation::Fixed {
+            None
+        } else if self.speech_samples > 0 {
+            Some(true)
+        } else {
+            (!self.ambiguous_speech).then_some(false)
+        }
     }
 }
 
@@ -230,6 +240,30 @@ mod tests {
             cuts.extend(segmenter.finish());
             assert_eq!(cuts.len(), 1);
             assert_eq!(cuts[0].speech, Some(true));
+            assert!((1..=1200).contains(&cuts[0].speech_samples));
+        }
+    }
+
+    #[test]
+    fn speech_duration_includes_the_tail_but_not_silence_or_the_next_segment() {
+        let wav = crate::audio::WavChunk::from_encoded_bytes(
+            include_bytes!("../../tests/fixtures/audio/speech.wav").to_vec(),
+        );
+        let (rate, pcm) = crate::audio::decode_mono(&wav).unwrap();
+        let mut pcm = crate::audio::PcmResampler::new(rate, 24_000)
+            .unwrap()
+            .push(&pcm, true)
+            .unwrap();
+        pcm.truncate(12_000);
+        pcm.resize(30_000, 0);
+        for mode in [Segmentation::Fixed, Segmentation::PauseAware] {
+            let mut segmenter = Segmenter::new(24_000, 30_000, mode).with_speech_duration();
+            let cuts = segmenter.push(&pcm);
+            assert_eq!(cuts.len(), 1);
+            assert!((1..24_000).contains(&cuts[0].speech_samples));
+            assert_eq!(segmenter.open_speech_samples(), 0);
+            segmenter.push(&[0; 12_000]);
+            assert_eq!(segmenter.finish().unwrap().speech_samples, 0);
         }
     }
 

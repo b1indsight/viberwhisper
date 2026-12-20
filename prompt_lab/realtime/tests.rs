@@ -97,6 +97,7 @@ fn discarded_metadata_and_history_leaks_fail_local_checks() {
         prompt_input: None,
         index: 0,
         source_samples: 24_000,
+        speech_samples: Some(24_000),
         input: viberwhisper::development::Snapshot { contexts: vec![] },
         output: json!({"text":"old secret", "context":{"kind":"existing","id":"invented"},
             "memory_candidates":[{"kind":"proper_noun","text":"invented"}]}),
@@ -128,6 +129,7 @@ fn a_topic_string_can_reuse_an_existing_snapshot_label_without_a_kind() {
         prompt_input: None,
         index: 0,
         source_samples: 24_000,
+        speech_samples: Some(24_000),
         input: snapshot.clone(),
         output: json!({
             "text":"ready", "context":"project", "memory_candidates":[]
@@ -153,6 +155,7 @@ fn ungrounded_candidates_fail_metadata_checks_even_when_text_is_valid() {
         ),
         index: 0,
         source_samples: 24_000,
+        speech_samples: Some(24_000),
         input: empty.clone(),
         output: json!({
             "text":"使用Redis缓存。", "context":"开发",
@@ -198,6 +201,7 @@ fn metadata_passed(output: serde_json::Value) -> bool {
                 prompt_input: None,
                 index: 0,
                 source_samples: 24_000,
+                speech_samples: Some(24_000),
                 input: empty.clone(),
                 output,
             }],
@@ -239,6 +243,7 @@ fn context_assertions_round_trip_and_compare_exact_raw_strings() {
                     prompt_input: None,
                     index: 0,
                     source_samples: 24_000,
+                    speech_samples: Some(24_000),
                     input: empty.clone(),
                     output: json!({"text":"ready", "context":actual, "memory_candidates":[]}),
                 }],
@@ -443,6 +448,7 @@ fn scene_assertions_distinguish_sent_quotes_from_stored_history() {
     let mut segment = SegmentTrace {
         index: 0,
         source_samples: 24_000,
+        speech_samples: Some(24_000),
         prompt_input: None,
         input: Snapshot::default(),
         output: json!({"text":"ready", "context":"project", "memory_candidates":[]}),

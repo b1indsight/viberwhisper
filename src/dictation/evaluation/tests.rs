@@ -17,6 +17,7 @@ fn replay_preserves_support_counts_and_failed_recording_rollback() {
     let state = Replay::new(&seed, 100);
     let trace = SegmentTrace {
         source_samples: 24_000,
+        speech_samples: Some(24_000),
         prompt_input: Some(
             state
                 .memory
@@ -55,12 +56,15 @@ fn replay_preserves_support_counts_and_failed_recording_rollback() {
         twice.snapshot(100).contexts[0].candidates[0].supporting_recordings,
         2
     );
+    let mut impossible = second.clone();
+    impossible.speech_samples = Some(impossible.source_samples + 1);
+    assert!(learned.replay("second", 100, &[impossible], true).is_err());
     let mut short = second.clone();
-    short.source_samples = 23_999;
+    short.speech_samples = Some(23_999);
     let input = learned
         .memory
         .prompt_input(&learned.memory.stable_prefix(), 100)
-        .for_segment(short.source_samples);
+        .for_segment(short.speech_samples.unwrap());
     short.input = input.snapshot();
     short.prompt_input = Some(input);
     assert!(short.input.history_is_empty());
@@ -69,7 +73,7 @@ fn replay_preserves_support_counts_and_failed_recording_rollback() {
         .unwrap();
     assert_eq!(after_short.snapshot(100), twice.snapshot(100));
     // Replay rejects a duration claiming that omitted history should have been visible.
-    short.source_samples = 24_000;
+    short.speech_samples = Some(24_000);
     assert!(learned.replay("second", 100, &[short], true).is_err());
     assert_eq!(
         learned

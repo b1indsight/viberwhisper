@@ -50,7 +50,7 @@ HTTP calls `prepare_for_transcription` on a closed segment before entering the r
 It checks energy, validates the WAV, checks for speech, then adjusts loudness. The prepared
 audio retains every frame, channel and pause. Source WAVs and prompt-lab archives stay unchanged.
 [Realtime](dictation.md#audio-and-lifecycle) can begin streaming once the current segment has
-both audible audio and speech evidence. It uses the same final checks for segments still
+both audible audio and one second of detected speech. It uses the same final checks for segments still
 buffered at a cut or stop.
 
 Silero VAD v6.2 runs locally using CPU-only ONNX Runtime 1.20.0, statically linked
@@ -70,8 +70,9 @@ positive result, the original bytes remain eligible for upload. There is no firs
 model/runtime download.
 
 After energy and WAV validation, the worker reuses a cached speech decision when available.
-Known speech needs no tail inference. Otherwise a copied recurrent state
-checks only unfinished analysis samples, including the endpoint step and resampler residual.
+HTTP can skip tail inference after detecting speech. Realtime also measures speech duration
+to select history, so even after detecting speech it checks unfinished analysis samples
+on copied recurrent state, including the endpoint step and resampler residual.
 The FFT resampler rebuilds overlap from its last input block; preview padding never enters the
 live detector or source PCM. Scores carry source intervals, so delayed evidence from a previous
 segment cannot accept the next one. An uncertain cross-boundary positive, unavailable detector or
