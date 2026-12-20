@@ -275,8 +275,12 @@ reflows both controls without rewriting text or clearing selection/undo. A notif
 synchronously during layout is retained for the next layout pass; the first visible line is
 restored after the font change. The window is destroyed before its final font is released.
 
-The worker captures plain caret geometry before publishing the preview. macOS queries the selected
-range's AX bounds; Windows reads GUITHREADINFO's native caret and converts its client coordinates.
+The worker captures plain caret geometry before publishing the preview. macOS collapses
+`AXSelectedTextMarkerRange` to its end and queries `AXBoundsForTextMarkerRange`. If markers
+are unavailable or the rectangle is invalid, it tries the end of `AXSelectedTextRange`
+with `AXBoundsForRange`. Windows first asks UI Automation for an active TextPattern2 caret,
+then tries the end of a single TextPattern selection. For ordinary capture, a fresh
+GUITHREADINFO caret takes precedence over an editable control's bounding box.
 Win32 capture temporarily adopts the caret window's DPI context, maps both rectangle corners to
 logical screen coordinates, then converts each corner to physical pixels. Width and height come
 from the converted corners. A thread-local guard restores the original DPI context on success

@@ -1,4 +1,4 @@
-//! Window-scoped UI Automation geometry for editors without a Win32 caret.
+//! Window-scoped UI Automation geometry for focused editors.
 
 use anyhow::{Result, ensure};
 use windows::Win32::Foundation::{BOOL, HWND as AutomationWindow, POINT as AutomationPoint};
@@ -26,6 +26,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::super::thread_focus;
 use super::PreviewRect;
 
+pub(super) enum Anchor {
+    Caret(PreviewRect),
+    Control(PreviewRect),
+}
+
+impl Anchor {
+    pub(super) fn with_native_fallback(
+        self,
+        native: impl FnOnce() -> Option<PreviewRect>,
+    ) -> PreviewRect {
+        match self {
+            Self::Caret(rect) => rect,
+            Self::Control(rect) => native().unwrap_or(rect),
+        }
+    }
+}
+
 struct Apartment;
 
 impl Drop for Apartment {
@@ -39,10 +56,7 @@ impl Drop for Apartment {
 /// All COM objects are released before the worker's apartment; no text/value is retrieved.
 /// A click additionally requires affirmative writability and a hit on that element or its
 /// non-interactive text descendants, not merely the same browser/renderer HWND.
-pub(super) fn capture_anchor(
-    focus: HWND,
-    click: Option<(i32, i32)>,
-) -> Result<Option<PreviewRect>> {
+pub(super) fn capture_anchor(focus: HWND, click: Option<(i32, i32)>) -> Result<Option<Anchor>> {
     let window = unsafe { GetAncestor(focus, GA_ROOT) };
     if window.is_null() || unsafe { GetForegroundWindow() } != window {
         return Ok(None);
@@ -107,8 +121,8 @@ pub(super) fn capture_anchor(
             None
         }
     };
-    let anchor = if caret.is_some() {
-        caret
+    let anchor = if let Some(rect) = caret {
+        Some(Anchor::Caret(rect))
     } else if input_control {
         // A focused Edit/ComboBox is a reliable input boundary; a Document or browser
         // renderer may span the whole application and is not a useful fallback anchor.
@@ -119,6 +133,7 @@ pub(super) fn capture_anchor(
             bounds.right as f64 - bounds.left as f64,
             bounds.bottom as f64 - bounds.top as f64,
         )
+        .map(Anchor::Control)
     } else {
         None
     };
@@ -202,16 +217,18 @@ fn caret_anchor(
     element: &IUIAutomationElement,
     text: Option<&IUIAutomationTextPattern>,
 ) -> Result<Option<PreviewRect>> {
+    // Some providers advertise TextPattern2 but return no usable caret geometry.
+    // A single selection can still supply its end position via TextPattern.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
     {
         let mut active = BOOL::default();
-        let range = unsafe { pattern.GetCaretRange(&mut active) }?;
-        return if active.as_bool() {
-            range_bounds(&range)
-        } else {
-            Ok(None)
-        };
+        if let Ok(range) = unsafe { pattern.GetCaretRange(&mut active) }
+            && active.as_bool()
+            && let Ok(Some(rect)) = range_bounds(&range)
+        {
+            return Ok(Some(rect));
+        }
     }
     let Some(text) = text else { return Ok(None) };
     let selection = unsafe { text.GetSelection() }?;
