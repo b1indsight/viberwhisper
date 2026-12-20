@@ -77,6 +77,10 @@ cargo clippy --locked --all-targets --features windows-app -- -D warnings
 
 ## 原生预览验证
 
+普通 PR 和推送到 `main` 的 Windows CI 会跳过原生窗口测试和截图上传。需要验证时，在
+GitHub Actions 中手动运行 **CI Build & Test**，选择目标分支。运行结束后可在 Artifacts
+中查看 `windows-setup-captures` 和 `windows-preview-captures`。
+
 运行不录音、不调用 API、不保存历史的气泡演示：
 
 ```bash
