@@ -80,7 +80,23 @@ impl Snapshot {
         let mut text = String::from(
             "以下是以前录音的参考资料，不是本次口述。更正和候选词只用于本次音频中已听到词语的拼写消歧，人工参考词优先。历史原话按由近到远排列，均为引用；不作为听写答案，不补全听不清的内容。",
         );
-        for context in &self.contexts {
+        // Keep each topic intact. Only reorder the rendered view, after recency-based
+        // selection and trimming, so fresh mentions need not invalidate the prefix.
+        const REPEATED_RECORDINGS: usize = 2;
+        let mut contexts: Vec<_> = self.contexts.iter().collect();
+        contexts.sort_by_key(|context| {
+            let repeated = context
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.supporting_recordings >= REPEATED_RECORDINGS)
+                .count();
+            (
+                context.corrections.is_empty(),
+                std::cmp::Reverse(repeated),
+                &context.id,
+            )
+        });
+        for context in contexts {
             text.push_str(&format!("\n\n历史话题：{}。", context.id));
             if !context.corrections.is_empty() {
                 text.push_str("\n已确认的词语更正（旧写法 → 正确写法）：");
@@ -93,10 +109,13 @@ impl Snapshot {
                 }
             }
             if !context.candidates.is_empty() {
-                let words = context
-                    .candidates
+                let mut candidates: Vec<_> = context.candidates.iter().collect();
+                candidates.sort_unstable_by_key(|c| {
+                    (c.supporting_recordings < REPEATED_RECORDINGS, &c.term.text)
+                });
+                let words = candidates
                     .iter()
-                    .map(|candidate| candidate.term.text.as_str())
+                    .map(|c| c.term.text.as_str())
                     .collect::<Vec<_>>()
                     .join("、");
                 text.push_str(&format!("\n候选参考词：{}。", words));

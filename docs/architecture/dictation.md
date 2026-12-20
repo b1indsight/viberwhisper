@@ -158,7 +158,13 @@ reference, inline dynamic-context text, committed audio item reference. It retai
 `conversation=none`, correlation `metadata`, output settings and exactly the declared instructions.
 Below one second, the dynamic context is empty before request construction and trace capture;
 traces record the unpadded source sample count, and replay applies the same visibility policy.
-The prefix and runtime reference use natural-language topic and word lists. Each historical topic
+The prefix and runtime reference use natural-language topic and word lists.
+Only the rendered history is reordered. Topics with confirmed corrections come first.
+Within each group, topics with more candidates supported by at least two distinct recordings
+come first, with topic ID breaking ties. Within a topic, candidates supported
+by multiple recordings precede singletons. Each group is sorted by spelling so changes
+in recency and frequency within the group do not invalidate the prefix.
+Selection, trimming, and the stored snapshot retain their original order. Each historical topic
 lists confirmed word corrections as quoted old/correct spelling pairs, then nonempty candidate
 spellings, then recent sentences as individually JSON-escaped string quotations. Sentence order,
 duplicates and content are preserved; embedded line breaks cannot create new prompt headings.

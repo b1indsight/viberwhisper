@@ -69,6 +69,46 @@ fn natural_reference_preserves_terms_corrections_and_history_without_program_fie
 }
 
 #[test]
+fn rendering_ignores_recency_churn_without_changing_retrieval_order() {
+    let mut snapshot: super::Snapshot = serde_json::from_value(json!({"contexts":[{
+        "id":"A", "label":"A", "long_term":[], "history":["recent"],
+        "candidates":[{"context":"A","kind":"proper_noun","text":"Alpha","supporting_recordings":1}]
+    }, {
+        "id":"B", "label":"B", "long_term":[], "history":["new","old"],
+        "candidates":[
+            {"context":"B","kind":"proper_noun","text":"Zulu","supporting_recordings":3},
+            {"context":"B","kind":"proper_noun","text":"Bravo","supporting_recordings":2},
+            {"context":"B","kind":"proper_noun","text":"Able","supporting_recordings":1}
+        ]
+    }]}))
+    .unwrap();
+    let original = snapshot.clone();
+    let rendered = snapshot.reference_text();
+    assert_eq!(snapshot, original);
+    assert!(rendered.contains("候选参考词：Bravo、Zulu、Able。"));
+    assert!(rendered.find("Zulu").unwrap() < rendered.find("recent").unwrap());
+
+    // Reordering the same evidence must not invalidate a cached text prefix.
+    snapshot.contexts.reverse();
+    snapshot.contexts[0].candidates.reverse();
+    snapshot.contexts[0].candidates[1].supporting_recordings += 2;
+    assert_eq!(snapshot.reference_text(), rendered);
+    snapshot.contexts[1].history.insert(0, "latest".into());
+    let updated = snapshot.reference_text();
+    assert_eq!(
+        rendered.split_once("recent").unwrap().0,
+        updated.split_once("latest").unwrap().0
+    );
+    assert!(updated.find("latest").unwrap() < updated.find("recent").unwrap());
+
+    // A tie in the number of repeated terms is broken by topic ID, not recency.
+    snapshot.contexts[0].candidates[1].supporting_recordings = 1;
+    snapshot.contexts[1].candidates[0].supporting_recordings = 2;
+    let tied = snapshot.reference_text();
+    assert!(tied.find("Alpha").unwrap() < tied.find("Bravo").unwrap());
+}
+
+#[test]
 fn dynamic_context_cannot_evict_a_frozen_prefix_at_the_joint_budget_limit() {
     // A later topic adds JSON envelope overhead even after all its history is trimmed.
     // Reserve the accepted vocabulary and remove dynamic-only topics before altering it.
@@ -113,4 +153,25 @@ fn dynamic_context_cannot_evict_a_frozen_prefix_at_the_joint_budget_limit() {
             context.long_term
         );
     }
+}
+
+#[test]
+fn confirmed_corrections_precede_unconfirmed_topics() {
+    let mut snapshot: super::Snapshot = serde_json::from_value(json!({"contexts":[{
+        "id":"A", "label":"A", "long_term":[], "history":["transient"],
+        "candidates":[{"context":"A","kind":"proper_noun","text":"Draft","supporting_recordings":1}]
+    }, {
+        "id":"Z", "label":"Z", "long_term":[], "candidates":[], "history":[],
+        "corrections":[{"from":"Rustt","to":"Rust"}]
+    }]}))
+    .unwrap();
+    let before = snapshot.reference_text();
+    assert!(before.find("Rustt").unwrap() < before.find("Draft").unwrap());
+    snapshot.contexts[0].history.clear();
+    snapshot.contexts[0].candidates[0].term.text = "Changed".into();
+    let after = snapshot.reference_text();
+    assert_eq!(
+        before.split_once("Draft").unwrap().0,
+        after.split_once("Changed").unwrap().0
+    );
 }

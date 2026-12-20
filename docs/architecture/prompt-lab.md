@@ -211,8 +211,8 @@ trace. Readers preflight versions before deserializing nested assertions, so old
 policy-v1/v2/v3/v4 reports fail with migration/rerun guidance instead of being rescored under the new
 rules. Cross-policy comparisons are rejected before networking; migrate the cases and rerun the
 baseline to compare with policy v6. Policy v5 reports remain readable. All new Realtime evaluations,
-including ordinary runs without scenarios, record `stt.input_layout=stable-prefix-dynamic-audio-v3`.
-This identity covers history's quoted-record representation and reference-ending boundary as well
+including ordinary runs without scenarios, record `stt.input_layout=stable-prefix-dynamic-audio-v4`.
+This identity covers stability ordering, history's quoted records and reference-ending boundary as well
 as input order and omission of runtime history below one second. Segment traces include the
 captured 24 kHz sample count before padding; replay recomputes history visibility from that count,
 without clearing stored memory or configured vocabulary. Earlier layouts or reference formats
