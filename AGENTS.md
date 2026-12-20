@@ -77,7 +77,7 @@ gh pr create --head feat/my-change  # Open a GitHub PR for review
 ```bash
 # macOS
 cargo install cargo-bundle    # Install bundler (one-time)
-cargo bundle --release        # Create .app bundle
+cargo bundle --release --bin viberwhisper  # Create .app bundle
 ```
 
 The canonical cross-platform packaging, dry-run, version/tag, publication, verification, and

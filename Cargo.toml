@@ -89,7 +89,7 @@ tokio = { version = "1", features = ["io-util", "test-util"] }
 [patch.crates-io]
 rdev = { path = "vendor/rdev" }
 
-[package.metadata.bundle]
+[package.metadata.bundle.bin.viberwhisper]
 name = "ViberWhisper"
 identifier = "com.b1indsight.viberwhisper"
 icon = ["assets/icon-32x32.png", "assets/icon-128x128.png", "assets/icon-256x256.png"]
