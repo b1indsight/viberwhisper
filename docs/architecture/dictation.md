@@ -69,13 +69,12 @@ and short instructions; example-like text in other components is left alone.
 Both final combinations retain the 4096-Unicode-character limit, including separators.
 
 The bundled Realtime prompt keeps the JSON contract next to the input roles in `task`.
-The `language` component covers model names, suffixes and number formatting. The required
-`output_format` and `numbers` keys are empty so the fixed composition order preserves the
-tested wording without repeating instructions. The prompt asks for the full utterance,
-including instructions spoken after a model name, and distinguishes the letter o from zero.
-It retains the 64-character topic limit and the first eight proper-name occurrences, including
-repetitions. The separate `examples` component shows a time correction, a model name and a
-condition in one JSON response. Short segments omit that example and retain the JSON contract.
+`cleanup` groups spoken corrections, preservation of independent clauses, number formatting
+and technical spelling in the tested order. Other required rule keys are empty. The model
+should replace a retracted value with its correction while retaining comparisons, distinct
+objects and independent negations. The separate `examples` component demonstrates corrections
+to locations, times, quantities and dates, followed by a reminder to preserve trailing clauses.
+Short segments omit that block and retain the JSON contract and correction rules.
 Runtime validation still checks the returned metadata.
 
 `prompt()` and `short_prompt()` compose only saved components; a connection can precompute both
@@ -239,8 +238,8 @@ unexpired observations, persistent corrections and configured terms supply label
 Model-returned observations of already
 known terms refresh their short-term lifetime; merely including a term in the prompt does not.
 Topic selection remains a model decision, not proof of accurate classification. The bundled prompt
-requests `text: String`, `context: String` and `memory_candidates: Vec<String>`, in that order;
-the result parser validates the fields independently of their JSON order. A topic label
+requests `context: String`, `text: String` and `memory_candidates: Vec<String>`, in that order.
+The result parser validates the fields independently of their JSON order. A topic label
 can reuse a snapshot ID or name a new topic; the exact reserved string `"未知语境"` means unknown.
 `DictationResult.context: Option<String>` maps that sentinel to `None`; malformed null, missing or
 wrong-type context also degrades to `None`, but fails evaluation metadata checks. Unknown context

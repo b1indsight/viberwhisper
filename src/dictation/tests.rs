@@ -538,6 +538,29 @@ fn manual_terms_survive_other_contexts_large_history() {
 }
 
 #[test]
+fn bundled_correction_examples_are_valid_realtime_responses() {
+    let settings = crate::core::config::ConfigDocument::default().dictation;
+    let short = settings.short_prompt().unwrap();
+    assert!(short.contains("改口"));
+    assert!(short.contains("memory_candidates"));
+    assert!(!short.contains("示例输入："));
+
+    let normal = settings.prompt();
+    let examples = normal.strip_prefix(&short).unwrap();
+    let mut count = 0;
+    for output in examples
+        .lines()
+        .filter_map(|s| s.strip_prefix("示例输出："))
+    {
+        let result = DictationResult::parse(output).unwrap();
+        assert!(result.metadata_valid);
+        assert!(!result.text.is_empty());
+        count += 1;
+    }
+    assert_eq!(count, 4);
+}
+
+#[test]
 fn realtime_settings_ignore_unused_http_and_cleanup_settings() {
     let mut document: crate::core::config::ConfigDocument =
         serde_json::from_str(include_str!("../../config.example.json")).unwrap();

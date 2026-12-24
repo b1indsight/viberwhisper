@@ -75,13 +75,17 @@ Authorization。地址使用 `ws://` 或 `wss://`，不要在 URL 中放密钥�
 候选须让模型返回约定的 JSON 字段。
 `memory.enabled=false` 同时关闭长短期记忆和纠错表的读取、学习与应用。
 
-模型在同一次音频响应中输出整理后的文字、话题标签和专名字符串数组，例如：
+默认提示词要求模型清理口述中的改口。例如说“寄到东门，不对，是西门，到了打电话”，
+期望得到“寄到西门，到了打电话”。独立的否定句应保留，比较或替换指令中的两个对象也应保留。
+模型可能保留旧值或漏掉后半句，确认前请核对时间、数量和否定条件。
+
+模型在同一次音频响应中输出话题标签、整理后的文字和专名字符串数组。
 
 ```json
 {
   "context": "编程工具",
-  "memory_candidates": ["Codex", "Redis", "Codex"],
-  "text": "用 Codex 连接 Redis，再让 Codex 检查。"
+  "text": "用 Codex 连接 Redis，再让 Codex 检查。",
+  "memory_candidates": ["Codex", "Redis", "Codex"]
 }
 ```
 
