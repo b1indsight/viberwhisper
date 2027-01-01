@@ -21,6 +21,36 @@ pub(crate) use super::macos::preview::{NativePreview, NativeTarget};
 #[cfg(target_os = "windows")]
 pub(crate) use super::windows::preview::{NativePreview, NativeTarget};
 
+/// Only the destination worker advances this session-local counter.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DestinationRevision(pub u64);
+
+/// Stored by the native window and copied at key release, before events are queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayedDestination {
+    pub session_id: SessionId,
+    pub revision: DestinationRevision,
+}
+
+impl From<SessionId> for DisplayedDestination {
+    fn from(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            revision: DestinationRevision::default(),
+        }
+    }
+}
+
+impl DisplayedDestination {
+    pub(crate) fn event(self, action: PreviewAction) -> PreviewEvent {
+        PreviewEvent {
+            session_id: self.session_id,
+            revision: self.revision,
+            action,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum PreviewAction {
     Confirm(String),
@@ -29,6 +59,7 @@ pub(crate) enum PreviewAction {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreviewEvent {
+    pub revision: DestinationRevision,
     pub session_id: SessionId,
     pub action: PreviewAction,
 }
@@ -46,9 +77,25 @@ pub(crate) fn scene_key(identity: impl std::hash::Hash) -> u64 {
     KEYS.hash_one(identity)
 }
 
+/// Passed synchronously to the writer on the destination worker. Only macOS
+/// resolves focus again between validation and choosing an insertion route.
+#[derive(Default)]
+pub(crate) struct ValidatedFocus {
+    #[cfg(target_os = "macos")]
+    pub(super) element:
+        Option<objc2_core_foundation::CFRetained<objc2_application_services::AXUIElement>>,
+}
+
 /// A native destination stays on the worker that captured it. Validation must also
 /// run immediately before injection, after any platform focus-settling delay.
 pub(crate) trait DeliveryTarget {
+    /// Only a positive native identity match permits reuse of an earlier anchor.
+    fn same_input(&self, _other: &Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     fn name(&self) -> String;
     fn scene_key(&self) -> Option<u64> {
         None
@@ -58,6 +105,10 @@ pub(crate) trait DeliveryTarget {
     }
     fn restore(&self) -> Result<()>;
     fn validate(&self) -> Result<()>;
+    fn validate_for_write(&self) -> Result<ValidatedFocus> {
+        self.validate()?;
+        Ok(ValidatedFocus::default())
+    }
 }
 
 /// Both native windows consume confirmation key-down and repeat events, but only
@@ -89,6 +140,17 @@ impl ConfirmationKey {
     }
 }
 
+const ACTIVATION_LIMIT: Duration = Duration::from_millis(500);
+
+/// Start the retry budget at the actual mouse release. A burst of rejected
+/// clicks must not add a fresh half-second delay per queued point.
+pub(super) fn wait_for_click(
+    occurred_at: Instant,
+    validate: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    retry_activation(validate, || occurred_at.elapsed(), std::thread::sleep)
+}
+
 /// Native activation may finish on another input queue. Retry validation on the
 /// worker for up to 500 ms, retaining the final error when the target never settles.
 pub(super) fn wait_for_activation(validate: impl FnMut() -> Result<()>) -> Result<()> {
@@ -101,12 +163,13 @@ fn retry_activation(
     mut elapsed: impl FnMut() -> Duration,
     mut pause: impl FnMut(Duration),
 ) -> Result<()> {
+    anyhow::ensure!(elapsed() < ACTIVATION_LIMIT, "Input event expired");
     loop {
         let result = validate();
-        if result.is_ok() || elapsed() >= Duration::from_millis(500) {
+        if result.is_ok() || elapsed() >= ACTIVATION_LIMIT {
             return result;
         }
-        pause(Duration::from_millis(10));
+        pause(Duration::from_millis(10).min(ACTIVATION_LIMIT.saturating_sub(elapsed())));
     }
 }
 
@@ -118,7 +181,10 @@ mod fallback {
         pub(crate) fn capture() -> Result<Self> {
             anyhow::bail!("Desktop preview is unsupported on this platform")
         }
-        pub(crate) fn capture_after_click(_: (f64, f64)) -> Result<Self> {
+        pub(crate) fn capture_at_stop() -> Result<Self> {
+            Self::capture()
+        }
+        pub(crate) fn capture_after_click(_: (f64, f64), _: Instant) -> Result<Self> {
             Self::capture()
         }
     }
@@ -140,7 +206,7 @@ mod fallback {
         }
         pub(crate) fn show(
             &mut self,
-            _: SessionId,
+            _: DisplayedDestination,
             _: &str,
             _: &str,
             _: Option<PreviewRect>,
@@ -151,7 +217,7 @@ mod fallback {
         pub(crate) fn show_error(&mut self, _: &str, _: bool) {}
         pub(crate) fn show_streaming(
             &mut self,
-            _: SessionId,
+            _: DisplayedDestination,
             _: &str,
             _: &str,
             _: Option<PreviewRect>,
@@ -162,8 +228,17 @@ mod fallback {
         pub(crate) fn update_text(&mut self, _: &str, _: bool, _: Option<&str>) -> Result<()> {
             anyhow::bail!("Desktop preview is unsupported on this platform")
         }
-        pub(crate) fn relocate(&mut self, _: &str, _: PreviewRect, _: Option<&str>) -> Result<()> {
+        pub(crate) fn relocate(
+            &mut self,
+            _: DisplayedDestination,
+            _: &str,
+            _: Option<PreviewRect>,
+            _: Option<&str>,
+        ) -> Result<()> {
             anyhow::bail!("Desktop preview is unsupported on this platform")
+        }
+        pub(crate) fn hit_test(&self, _: (f64, f64)) -> bool {
+            false
         }
         pub(crate) fn focus(&self) {}
         pub(crate) fn hide(&self) {}
@@ -219,6 +294,35 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().to_string(), "activation pending");
         assert_eq!(elapsed.get(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn queued_clicks_share_the_elapsed_activation_budget() {
+        // The first missed hit consumed the deadline of several queued releases.
+        // Expired points must never be hit-tested against a newly focused window.
+        let elapsed = std::cell::Cell::new(Duration::from_millis(497));
+        for _ in 0..8 {
+            assert!(
+                retry_activation(
+                    || {
+                        assert!(elapsed.get() <= ACTIVATION_LIMIT);
+                        anyhow::bail!("no editor")
+                    },
+                    || elapsed.get(),
+                    |delay| elapsed.set(elapsed.get() + delay),
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(elapsed.get(), ACTIVATION_LIMIT);
+        assert!(
+            retry_activation(
+                || panic!("expired click was retried"),
+                || elapsed.get(),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
     }
 
     #[test]

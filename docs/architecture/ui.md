@@ -33,29 +33,27 @@ Each pending candidate stores one session ID and a single confirmation phase: re
 or retry blocked. Matching-session cancellation remains available after retries are blocked,
 and queued callbacks are rejected while an accepted command is in progress.
 
-HTTP and Realtime start the same destination owner when recording starts. It tries capture at
-start, again at stop if there is no anchor, and then on a post-stop input click if still unpositioned.
-The first valid anchor and its corresponding native target remain paired; a successful capture
-without geometry does not lock selection. Recognition completion only provides text, never a fourth
-capture. Recognition/cleanup waits on a separate session worker so input clicks remain actionable
-before and after Ready. Only text, destination metadata, session IDs and commands cross threads.
-The native target stays on its original owner until confirmation or cancellation.
-The recording machine stays `Stopping` until that worker returns; the microphone and tray already
-show stopped. Stop capture is acknowledged before any preview activation. Pending recording requests
-then focus the current preview. Confirmation accepts one
-transaction at a time, carries the current edited text, saves each confirmed revision once,
-restores the target and validates it after the platform
-focus delay. Failures preserve the candidate; partial SendInput acceptance disables automatic retry.
-Cancel drops the candidate without saving history and explicitly wakes the owner; exit also cancels
-the gate. Completion follows destination restoration and recognition cleanup.
+HTTP and Realtime start the same destination worker at recording start. It owns native
+targets throughout the session. It checks the focused editor again before stop acknowledgement
+to pick up keyboard switches. Recognition and cleanup run separately. Receiving text never
+captures focus. The recording machine remains in `Stopping` until the worker returns.
 
-The existing global input hook forwards left-button release separately from hotkey events, capturing
-its screen point and monotonic time in the callback. Only clicks after the current stop boundary are
-eligible; native hit testing must match the currently focused editable control. Invalid, secure,
-read-only, tray and own-window clicks do not lock selection. Late selection updates metadata and
-relocates the existing bubble without replacing text, selection, scrolling or undo, and without
-activating it. Original recognition warnings survive removal of an unavailable-target warning.
-Selection closes at confirmation/cancellation, and error-only previews cannot gain delivery capability.
+The input hook timestamps left-button releases. The event loop accepts current-session clicks
+during recording, generation and editing, excluding the bubble itself. The worker verifies
+the point against the focused writable editor. Invalid clicks preserve the selection. A valid
+switch updates the scene key and publishes the target description and optional geometry together.
+The existing preview relocates without activation or replacement of edits, selection, scrolling,
+undo or recognition warnings. Only the first stop acknowledgement activates a visible stream.
+
+Each selection has a session-local revision. The native key-release callback captures the
+displayed revision with the edited text before queueing confirmation. If native capture overtook
+the display, the worker republishes the destination
+and requests another confirmation before saving or typing. Otherwise it restores and validates
+the saved target, saves each confirmed revision once, then rechecks focus after the platform
+delay. The UI ignores clicks while confirmation is in progress. After an unsent failure only
+new clicks are eligible. Partial or uncertain delivery blocks retries. Error-only previews
+cannot acquire delivery capability. Cancel wakes the owner without committing the candidate.
+See the [switching walkthrough](../usage.md#切换输入框).
 
 Realtime additionally uses a recording-scoped latest-text mailbox to wake the UI without
 queuing every token. Provisional text is read-only/selectable, Enter cannot confirm it, and no

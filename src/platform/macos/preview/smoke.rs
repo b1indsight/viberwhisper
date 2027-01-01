@@ -277,6 +277,7 @@ impl NativePreview {
             .ok_or_else(|| anyhow!("No preview"))?
             .clone();
         let state = window.ivars();
+        let displayed = state.displayed.get().unwrap();
         let saved_anchor = state.anchor.get();
         let saved_title = window.title();
         let saved_text = state.text.string().to_string();
@@ -325,7 +326,12 @@ impl NativePreview {
                 window.setFrameOrigin(NSPoint::new(frame.origin.x + 20.0, frame.origin.y + 20.0));
                 let anchor = PreviewRect::new(work.x + 51.0, work.y + 93.0, 1.0, 18.0).unwrap();
                 let warning = ready.then_some("识别提醒");
-                self.relocate("Late input target", anchor, warning)?;
+                // A verified editor can provide no bounds. Subsequent switches
+                // must still relocate the same live editor with its undo stack.
+                let mut other = displayed;
+                other.revision.0 += 1;
+                self.relocate(other, "Unpositioned editor", None, warning)?;
+                self.relocate(displayed, "Late input target", Some(anchor), warning)?;
                 let expected = position::origin(anchor, window.frame().size, work, top);
                 let actual = window.frame();
                 let scroll = state.scroll.documentVisibleRect().origin;

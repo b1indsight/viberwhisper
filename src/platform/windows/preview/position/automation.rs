@@ -1,4 +1,4 @@
-//! Window-scoped UI Automation geometry for focused editors.
+//! Worker-owned UI Automation identity and geometry for focused editors.
 
 use anyhow::{Result, ensure};
 use windows::Win32::Foundation::{BOOL, HWND as AutomationWindow, POINT as AutomationPoint};
@@ -52,19 +52,45 @@ impl Drop for Apartment {
     }
 }
 
-/// Capture only the saved window's focused editable element, then recheck native/UIA focus.
-/// All COM objects are released before the worker's apartment; no text/value is retrieved.
-/// A click additionally requires affirmative writability and a hit on that element or its
-/// non-interactive text descendants, not merely the same browser/renderer HWND.
-pub(super) fn capture_anchor(focus: HWND, click: Option<(i32, i32)>) -> Result<Option<Anchor>> {
-    let window = unsafe { GetAncestor(focus, GA_ROOT) };
-    if window.is_null() || unsafe { GetForegroundWindow() } != window {
-        return Ok(None);
+/// Retain the provider identity because multiple editors can share a renderer HWND.
+/// Fields drop in declaration order, so both interfaces release before CoUninitialize.
+pub(in crate::platform::windows::preview) struct Editor {
+    element: IUIAutomationElement,
+    automation: IUIAutomation2,
+    _apartment: Apartment,
+}
+
+impl Editor {
+    pub(in crate::platform::windows::preview) fn same_input(&self, other: &Self) -> bool {
+        unsafe {
+            self.automation
+                .CompareElements(&self.element, &other.element)
+        }
+        .is_ok_and(|same| same.as_bool())
     }
-    let thread = unsafe { GetWindowThreadProcessId(window, std::ptr::null_mut()) };
-    if thread_focus(thread)? != focus {
-        return Ok(None);
+
+    /// Query fresh properties even when the provider hasn't changed its element identity.
+    pub(in crate::platform::windows::preview) fn validate(&self) -> Result<()> {
+        let focused = unsafe { self.automation.GetFocusedElement() }?;
+        ensure!(
+            unsafe { self.automation.CompareElements(&self.element, &focused) }?.as_bool(),
+            "原输入框已变化"
+        );
+        let text =
+            unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+                .ok();
+        ensure!(
+            editable(&focused, text.as_ref())?
+                && unsafe { focused.CurrentHasKeyboardFocus()? }.as_bool(),
+            "原输入框已失焦或不可编辑"
+        );
+        Ok(())
     }
+}
+
+/// Only an unavailable automation service permits initial native-only capture.
+/// After connection, any failure to identify or verify focus rejects this target.
+fn connect() -> Result<(Apartment, IUIAutomation2)> {
     // SAFETY: Capture runs on the windowless destination worker, never the preview thread.
     // S_OK and S_FALSE both require one CoUninitialize; a changed-apartment error does not.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
@@ -77,8 +103,36 @@ pub(super) fn capture_anchor(focus: HWND, click: Option<(i32, i32)>) -> Result<O
         automation.SetConnectionTimeout(500)?;
         automation.SetTransactionTimeout(500)?;
     }
+    Ok((_apartment, automation))
+}
+
+/// Geometry is optional, but losing the focused element is a capture failure.
+pub(super) fn capture(
+    focus: HWND,
+    click: Option<(i32, i32)>,
+) -> Result<Option<(Editor, Option<Anchor>)>> {
+    let window = unsafe { GetAncestor(focus, GA_ROOT) };
+    ensure!(
+        !window.is_null() && unsafe { GetForegroundWindow() } == window,
+        "原输入窗口已变化"
+    );
+    let thread = unsafe { GetWindowThreadProcessId(window, std::ptr::null_mut()) };
+    ensure!(thread_focus(thread)? == focus, "原输入框已变化");
+    let (_apartment, automation) = match connect() {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::debug!(%error, "UI Automation unavailable");
+            return Ok(None);
+        }
+    };
+    let editor = Editor {
+        element: unsafe { automation.GetFocusedElement() }?,
+        automation,
+        _apartment,
+    };
+    let automation = &editor.automation;
+    let element = &editor.element;
     let root = unsafe { automation.ElementFromHandle(AutomationWindow(window as isize)) }?;
-    let element = unsafe { automation.GetFocusedElement() }?;
     // Confirm ancestry before querying any geometry. Native focus alone identifies only
     // the renderer HWND, and searching HasKeyboardFocus can match an ancestor container.
     let walker = unsafe { automation.RawViewWalker() }?;
@@ -91,30 +145,14 @@ pub(super) fn capture_anchor(focus: HWND, click: Option<(i32, i32)>) -> Result<O
         }
         ancestor = unsafe { walker.GetParentElement(&ancestor) }?;
     }
-    ensure!(
-        belongs_to_window,
-        "UIA focus is outside the captured window"
-    );
-    if unsafe { element.CurrentIsPassword()? }.as_bool()
-        || unsafe { element.CurrentIsOffscreen()? }.as_bool()
-        || !unsafe { element.CurrentIsEnabled()? }.as_bool()
-    {
-        return Ok(None);
-    }
-    let control = unsafe { element.CurrentControlType() }?;
+    ensure!(belongs_to_window, "输入框不属于当前窗口");
     let text =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.ok();
-    let writable = writability(&element, text.as_ref())?;
-    let input_control = control == UIA_EditControlTypeId
-        || (control == UIA_ComboBoxControlTypeId && writable == Some(true));
-    if writable == Some(false) || (!input_control && writable != Some(true)) {
-        return Ok(None);
-    }
+    ensure!(editable(element, text.as_ref())?, "当前控件不可编辑");
     if let Some(point) = click {
-        ensure!(writable == Some(true), "Clicked input is not writable");
-        qualify_click(&automation, &element, point)?;
+        qualify_click(automation, element, point)?;
     }
-    let caret = match caret_anchor(&element, text.as_ref()) {
+    let caret = match caret_anchor(element, text.as_ref()) {
         Ok(anchor) => anchor,
         Err(error) => {
             tracing::debug!(%error, "UIA caret unavailable; trying editable control bounds");
@@ -123,41 +161,51 @@ pub(super) fn capture_anchor(focus: HWND, click: Option<(i32, i32)>) -> Result<O
     };
     let anchor = if let Some(rect) = caret {
         Some(Anchor::Caret(rect))
-    } else if input_control {
+    } else if unsafe { element.CurrentControlType() }
+        .is_ok_and(|role| [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&role))
+    {
         // A focused Edit/ComboBox is a reliable input boundary; a Document or browser
         // renderer may span the whole application and is not a useful fallback anchor.
-        let bounds = unsafe { element.CurrentBoundingRectangle() }?;
-        PreviewRect::new(
-            bounds.left as f64,
-            bounds.top as f64,
-            bounds.right as f64 - bounds.left as f64,
-            bounds.bottom as f64 - bounds.top as f64,
-        )
-        .map(Anchor::Control)
+        unsafe { element.CurrentBoundingRectangle() }
+            .ok()
+            .and_then(|bounds| {
+                PreviewRect::new(
+                    bounds.left as f64,
+                    bounds.top as f64,
+                    bounds.right as f64 - bounds.left as f64,
+                    bounds.bottom as f64 - bounds.top as f64,
+                )
+                .map(Anchor::Control)
+            })
     } else {
         None
     };
     // A provider can process focus changes during geometry or hit testing. The clicked
     // input and focused UIA element must still be identical before retaining its anchor.
     if let Some(point) = click {
-        qualify_click(&automation, &element, point)?;
-        // Recheck the same safety properties as above: an editor can become secure,
-        // disabled or read-only without its HWND or UIA identity changing.
-        if unsafe { element.CurrentIsPassword()? }.as_bool()
-            || unsafe { element.CurrentIsOffscreen()? }.as_bool()
-            || !unsafe { element.CurrentIsEnabled()? }.as_bool()
-            || writability(&element, text.as_ref())? != Some(true)
-        {
-            return Ok(None);
-        }
+        qualify_click(automation, element, point)?;
     }
-    let focused = unsafe { automation.GetFocusedElement() }?;
-    Ok((unsafe { GetForegroundWindow() } == window
-        && thread_focus(thread)? == focus
-        && unsafe { automation.CompareElements(&element, &focused) }?.as_bool()
-        && unsafe { element.CurrentHasKeyboardFocus()? }.as_bool())
-    .then_some(anchor)
-    .flatten())
+    editor.validate()?;
+    ensure!(
+        unsafe { GetForegroundWindow() } == window && thread_focus(thread)? == focus,
+        "获取位置时输入框已变化"
+    );
+    Ok(Some((editor, anchor)))
+}
+
+fn editable(
+    element: &IUIAutomationElement,
+    text: Option<&IUIAutomationTextPattern>,
+) -> Result<bool> {
+    // ValuePattern alone is also implemented by non-text controls such as sliders.
+    let text_control = text.is_some()
+        || [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId]
+            .contains(&unsafe { element.CurrentControlType()? });
+    Ok(text_control
+        && !unsafe { element.CurrentIsPassword()? }.as_bool()
+        && !unsafe { element.CurrentIsOffscreen()? }.as_bool()
+        && unsafe { element.CurrentIsEnabled()? }.as_bool()
+        && writability(element, text)? == Some(true))
 }
 
 fn writability(

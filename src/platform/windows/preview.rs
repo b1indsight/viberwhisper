@@ -3,7 +3,7 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow, ensure};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, CreateRoundRectRgn, DC_BRUSH,
     DC_PEN, DT_CALCRECT, DT_EDITCONTROL, DT_EXPANDTABS, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
@@ -27,10 +27,9 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::platform::preview::{
-    ConfirmationKey, DeliveryTarget, PreviewAction, PreviewEvent, PreviewKey, PreviewNotify,
-    PreviewRect, TextPatch, preview_origin, wait_for_activation,
+    ConfirmationKey, DeliveryTarget, DisplayedDestination, PreviewAction, PreviewKey,
+    PreviewNotify, PreviewRect, TextPatch, preview_origin, wait_for_activation, wait_for_click,
 };
-use crate::session::SessionId;
 
 #[path = "preview/position.rs"]
 mod position;
@@ -49,6 +48,7 @@ mod geometry_probe;
 pub(crate) struct NativeTarget {
     window: HWND,
     focus: HWND,
+    input: position::Input,
     thread: u32,
     process: u32,
     title: String,
@@ -86,22 +86,33 @@ fn reject_password(control: HWND) -> Result<()> {
 impl NativeTarget {
     pub(crate) fn capture() -> Result<Self> {
         let mut target = Self::capture_focused()?;
-        target.anchor = position::capture_anchor(target.thread, target.focus);
+        (target.input, target.anchor) = position::capture(target.thread, target.focus)?;
+        target.validate()?;
+        Ok(target)
+    }
+
+    /// A keyboard switch must be backed by a writable focused editor.
+    pub(crate) fn capture_at_stop() -> Result<Self> {
+        let target = Self::capture()?;
+        ensure!(
+            matches!(target.input, position::Input::Editor(_)),
+            "未找到可编辑的输入框"
+        );
         Ok(target)
     }
 
     /// Capture only when this release hit the currently focused writable input. A hook
     /// can run before the destination processes the click, so retry that correspondence
     /// on this worker, never by activating a window or waiting for identical samples.
-    pub(crate) fn capture_after_click(point: (f64, f64)) -> Result<Self> {
+    pub(crate) fn capture_after_click(
+        point: (f64, f64),
+        occurred_at: std::time::Instant,
+    ) -> Result<Self> {
         let mut captured = None;
-        wait_for_activation(|| {
+        wait_for_click(occurred_at, || {
             let mut target = Self::capture_focused()?;
-            target.anchor = Some(position::capture_after_click(
-                target.thread,
-                target.focus,
-                point,
-            )?);
+            (target.input, target.anchor) =
+                position::capture_after_click(target.thread, target.focus, point)?;
             target.validate()?;
             captured = Some(target);
             Ok(())
@@ -126,6 +137,7 @@ impl NativeTarget {
         Ok(Self {
             window,
             focus,
+            input: position::Input::Native,
             thread,
             process,
             title: String::from_utf16_lossy(&title[..count.max(0) as usize]),
@@ -148,6 +160,15 @@ impl NativeTarget {
 }
 
 impl DeliveryTarget for NativeTarget {
+    fn same_input(&self, other: &Self) -> bool {
+        self.window == other.window
+            && self.focus == other.focus
+            && self.process == other.process
+            && self.thread == other.thread
+            && matches!((&self.input, &other.input),
+                (position::Input::Editor(left), position::Input::Editor(right)) if left.same_input(right))
+    }
+
     fn scene_key(&self) -> Option<u64> {
         (!self.title.trim().is_empty()).then(|| {
             crate::platform::preview::scene_key((self.process, self.window as usize, &self.title))
@@ -183,6 +204,10 @@ impl DeliveryTarget for NativeTarget {
 
     fn validate(&self) -> Result<()> {
         self.valid_window()?;
+        // UIA providers can take time to answer. Check native focus after that call.
+        if let position::Input::Editor(editor) = &self.input {
+            editor.validate()?;
+        }
         ensure!(
             unsafe { GetForegroundWindow() } == self.window,
             "输入目标已切换，请重试或复制文字"
@@ -308,7 +333,7 @@ impl PreviewStyle {
 
 struct WindowState {
     notify: PreviewNotify,
-    session_id: Cell<Option<SessionId>>,
+    displayed: Cell<Option<DisplayedDestination>>,
     window: Cell<HWND>,
     text: Cell<HWND>,
     status: Cell<HWND>,
@@ -710,8 +735,8 @@ impl WindowState {
     }
 
     fn notify(&self, action: PreviewAction) {
-        if let Some(session_id) = self.session_id.get() {
-            (self.notify)(PreviewEvent { session_id, action });
+        if let Some(displayed) = self.displayed.get() {
+            (self.notify)(displayed.event(action));
         }
     }
 
@@ -943,7 +968,7 @@ impl NativePreview {
             scrollbar: None,
             state: Box::new(WindowState {
                 notify,
-                session_id: Cell::new(None),
+                displayed: Cell::new(None),
                 window: Cell::new(null_mut()),
                 text: Cell::new(null_mut()),
                 status: Cell::new(null_mut()),
@@ -1096,7 +1121,7 @@ impl NativePreview {
 
     pub(crate) fn show(
         &mut self,
-        session_id: SessionId,
+        displayed: DisplayedDestination,
         text: &str,
         destination: &str,
         anchor: Option<PreviewRect>,
@@ -1105,7 +1130,7 @@ impl NativePreview {
         if self.state.window.get().is_null() {
             self.create()?;
         }
-        self.state.session_id.set(Some(session_id));
+        self.state.displayed.set(Some(displayed));
         self.state.anchor.set(anchor);
         self.state.keys.borrow_mut().reset();
         self.state.held_keys.set(0);
@@ -1140,7 +1165,7 @@ impl NativePreview {
     /// Show provisional transcription without taking focus unless the recording has stopped.
     pub(crate) fn show_streaming(
         &mut self,
-        session_id: SessionId,
+        displayed: DisplayedDestination,
         text: &str,
         destination: &str,
         anchor: Option<PreviewRect>,
@@ -1149,7 +1174,7 @@ impl NativePreview {
         if self.state.window.get().is_null() {
             self.create()?;
         }
-        self.state.session_id.set(Some(session_id));
+        self.state.displayed.set(Some(displayed));
         self.state.anchor.set(anchor);
         self.state.keys.borrow_mut().reset();
         self.state.held_keys.set(0);
@@ -1192,21 +1217,30 @@ impl NativePreview {
     /// warning; delivery errors remain owned by the confirmation/retry path.
     pub(crate) fn relocate(
         &mut self,
+        displayed: DisplayedDestination,
         destination: &str,
-        anchor: PreviewRect,
+        anchor: Option<PreviewRect>,
         warning: Option<&str>,
     ) -> Result<()> {
         ensure!(
-            !self.state.window.get().is_null() && self.state.session_id.get().is_some(),
+            !self.state.window.get().is_null() && self.state.displayed.get().is_some(),
             "预览窗口尚未创建"
         );
-        self.state.anchor.set(Some(anchor));
+        if self.state.displayed.get() == Some(displayed) {
+            return Ok(());
+        }
+        self.state.anchor.set(anchor);
         let title = super::nul_terminated_utf16(&format!("ViberWhisper · {destination}"));
         ensure!(
             unsafe { SetWindowTextW(self.state.window.get(), title.as_ptr()) } != 0,
             "无法更新输入目标"
         );
-        self.state.set_message(warning)
+        self.state.set_message(warning)?;
+        if anchor.is_none() {
+            position::center(self.state.window.get());
+        }
+        self.state.displayed.set(Some(displayed));
+        Ok(())
     }
 
     /// Apply a word-aligned tail patch while preserving selection and user scroll state.
@@ -1318,6 +1352,17 @@ impl NativePreview {
             }
         }
     }
+    /// Exclude the preview and its child controls before Enter can hide them.
+    pub(crate) fn hit_test(&self, (x, y): (f64, f64)) -> bool {
+        let window = self.state.window.get();
+        let point = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        !window.is_null()
+            && unsafe { GetAncestor(WindowFromPhysicalPoint(point), GA_ROOT) } == window
+    }
+
     pub(crate) fn hide(&self) {
         if !self.state.window.get().is_null() {
             unsafe {
@@ -1326,7 +1371,7 @@ impl NativePreview {
         }
     }
     pub(crate) fn close(&mut self) {
-        self.state.session_id.set(None);
+        self.state.displayed.set(None);
         self.state.anchor.set(None);
         self.state.keys.borrow_mut().reset();
         self.state.held_keys.set(0);
@@ -1347,7 +1392,7 @@ impl NativePreview {
 
 impl Drop for NativePreview {
     fn drop(&mut self) {
-        self.state.session_id.set(None);
+        self.state.displayed.set(None);
         // Subclasses and the composition target borrow the HWNDs and the boxed state.
         drop(self.scrollbar.take());
         if !self.state.window.get().is_null() {

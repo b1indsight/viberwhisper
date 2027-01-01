@@ -21,9 +21,10 @@ use crate::core::recording_session::{
 use crate::dictation::Progress;
 use crate::history::HistoryStore;
 use crate::input::typer::TextTyper;
+use crate::platform::ValidatedFocus;
 use crate::platform::{
-    NativePlatform, NativePreview, NativeTarget, PlatformAction, PlatformEvent, PreviewAction,
-    PreviewEvent, PreviewRect,
+    DestinationRevision, DisplayedDestination, NativePlatform, NativePreview, NativeTarget,
+    PlatformAction, PlatformEvent, PreviewAction, PreviewEvent, PreviewRect,
 };
 use crate::postprocess::PostProcessor;
 use crate::session::SessionId;
@@ -47,14 +48,14 @@ struct FinalizationTask {
     gate: Arc<FinalizationGate>,
     stop: Option<mpsc::Sender<()>>,
     commands: Option<mpsc::Sender<PreviewCommand>>,
-    stopped_at: Option<Instant>,
+    selectable_since: Instant,
     stop_captured: bool,
 }
 
 struct StreamingPreview {
     session_id: SessionId,
     progress: Progress,
-    destination: Option<(String, Option<PreviewRect>)>,
+    destination: Option<(DestinationRevision, String, Option<PreviewRect>)>,
     shown: bool,
 }
 
@@ -64,15 +65,28 @@ impl StreamingPreview {
     fn render(
         &mut self,
         text: &str,
-        display: impl FnOnce(bool, &str, Option<PreviewRect>) -> anyhow::Result<()>,
+        display: impl FnOnce(
+            bool,
+            DisplayedDestination,
+            &str,
+            Option<PreviewRect>,
+        ) -> anyhow::Result<()>,
     ) {
-        let Some((destination, anchor)) = &self.destination else {
+        let Some((revision, destination, anchor)) = &self.destination else {
             return;
         };
         if text.is_empty() && !self.shown {
             return;
         }
-        match display(self.shown, destination, *anchor) {
+        match display(
+            self.shown,
+            DisplayedDestination {
+                session_id: self.session_id,
+                revision: *revision,
+            },
+            destination,
+            *anchor,
+        ) {
             Ok(()) => self.shown = true,
             Err(error) => {
                 error!(%error, "Could not display streaming recognition");
@@ -145,7 +159,7 @@ pub(super) struct ListenerApplication {
 
 pub(super) enum ListenerOutput {
     Delivery {
-        typer: Arc<dyn TextTyper>,
+        typer: Arc<dyn TextTyper<ValidatedFocus>>,
         post_processor: Arc<PostProcessor>,
         history: Option<HistoryStore>,
     },
@@ -155,7 +169,7 @@ pub(super) enum ListenerOutput {
 
 impl ListenerOutput {
     pub(super) fn delivery(
-        typer: Arc<dyn TextTyper>,
+        typer: Arc<dyn TextTyper<ValidatedFocus>>,
         post_processor: PostProcessor,
         history: Option<HistoryStore>,
     ) -> Self {
@@ -285,15 +299,20 @@ impl ListenerApplication {
                         return;
                     }
                     if let PlatformAction::PointerReleased { point, occurred_at } = action {
-                        if matches!(self.machine.state(), RecordingState::Stopping { .. })
+                        if let RecordingState::Recording { session_id }
+                        | RecordingState::Stopping { session_id } = self.machine.state()
                             && let Some(task) = &self.finalization
-                            && task
-                                .stopped_at
-                                .is_some_and(|stopped| occurred_at >= stopped)
+                            && *session_id == task.session_id
+                            && occurred_at >= task.selectable_since
+                            && self
+                                .pending_preview
+                                .as_ref()
+                                .is_none_or(PendingPreview::accepts_selection)
                             && !task.gate.is_cancelled()
                             && let Some(commands) = &task.commands
+                            && !self.preview.hit_test(point)
                         {
-                            let _ = commands.send(PreviewCommand::SelectAt(point));
+                            let _ = commands.send(PreviewCommand::SelectAt(point, occurred_at));
                         }
                         return;
                     }
@@ -387,6 +406,7 @@ impl ListenerApplication {
             PreviewUpdate::HistorySaved(text) => self.platform.tray.push_history(text),
             PreviewUpdate::PermissionRequired => self.show_permission_guidance_if_needed(),
             PreviewUpdate::Destination {
+                revision,
                 session_id,
                 destination,
                 anchor,
@@ -406,21 +426,27 @@ impl ListenerApplication {
                     .streaming_preview
                     .as_ref()
                     .is_some_and(|stream| stream.session_id == session_id && stream.shown)
-                    || self.pending_preview.as_ref().is_some_and(|pending| {
-                        pending.session_id == session_id && !pending.is_busy()
-                    });
+                    || self
+                        .pending_preview
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == session_id);
                 if shown
-                    && let Some(anchor) = anchor
-                    && let Err(error) =
-                        self.preview
-                            .relocate(&destination, anchor, warning.as_deref())
+                    && let Err(error) = self.preview.relocate(
+                        DisplayedDestination {
+                            session_id,
+                            revision,
+                        },
+                        &destination,
+                        anchor,
+                        warning.as_deref(),
+                    )
                 {
                     error!(%error, "Could not relocate confirmation preview");
                 }
                 if let Some(stream) = &mut self.streaming_preview
                     && stream.session_id == session_id
                 {
-                    stream.destination = Some((destination, anchor));
+                    stream.destination = Some((revision, destination, anchor));
                 }
                 if stopped_now && shown {
                     self.preview.focus();
@@ -428,6 +454,7 @@ impl ListenerApplication {
                 self.render_progress(session_id);
             }
             PreviewUpdate::Ready {
+                revision,
                 session_id,
                 text,
                 destination,
@@ -447,15 +474,19 @@ impl ListenerApplication {
                     stream.session_id == session_id && stream.shown
                 });
                 let can_confirm = !text.trim().is_empty();
+                let displayed = DisplayedDestination {
+                    session_id,
+                    revision,
+                };
                 let display = if shown {
                     self.preview
                         .update_text(&text, can_confirm, warning.as_deref())
                 } else if can_confirm {
                     self.preview
-                        .show(session_id, &text, &destination, anchor, warning.as_deref())
+                        .show(displayed, &text, &destination, anchor, warning.as_deref())
                 } else {
                     self.preview
-                        .show_streaming(session_id, &text, &destination, anchor, true)
+                        .show_streaming(displayed, &text, &destination, anchor, true)
                 };
                 if let Err(error) = display {
                     error!(%error, "Could not open confirmation preview");
@@ -481,6 +512,9 @@ impl ListenerApplication {
                     && pending.failed(session_id, retry_allowed)
                 {
                     self.preview.show_error(&error, retry_allowed);
+                    if let Some(task) = &mut self.finalization {
+                        task.selectable_since = Instant::now();
+                    }
                 }
             }
         }
@@ -503,12 +537,12 @@ impl ListenerApplication {
             return;
         };
         let text = stream.progress.latest();
-        stream.render(&text, |shown, destination, anchor| {
+        stream.render(&text, |shown, displayed, destination, anchor| {
             if shown {
                 self.preview.update_text(&text, false, None)
             } else {
                 self.preview
-                    .show_streaming(session_id, &text, destination, anchor, activate)
+                    .show_streaming(displayed, &text, destination, anchor, activate)
             }
         });
     }
@@ -540,16 +574,21 @@ impl ListenerApplication {
             );
             return;
         }
-        let Some(pending) = &mut self.pending_preview else {
+        let (Some(pending), Some(task)) = (&mut self.pending_preview, &self.finalization) else {
             return;
         };
         // Queued callbacks cannot undo or race an already confirmed transaction.
         match event.action {
-            PreviewAction::Confirm(text) if pending.begin(event.session_id) => {
+            PreviewAction::Confirm(text)
+                if task.session_id == event.session_id && pending.begin(event.session_id) =>
+            {
                 self.preview.hide();
                 if pending
                     .commands
-                    .send(PreviewCommand::Confirm(text))
+                    .send(PreviewCommand::Confirm {
+                        text,
+                        revision: event.revision,
+                    })
                     .is_err()
                 {
                     pending.failed(event.session_id, false);
@@ -660,6 +699,7 @@ impl ListenerApplication {
 
     /// Start resources in order, cleaning up the matching sessions when a step fails.
     fn start_session(&mut self, session_id: SessionId) -> SessionEvent {
+        let selectable_since = Instant::now();
         if self.start_error.take().is_some() {
             self.preview.close();
         }
@@ -691,7 +731,10 @@ impl ListenerApplication {
                 );
                 // No delivery worker exists yet. Esc or the next hotkey dismisses this bubble.
                 if matches!(self.output, ListenerOutput::Delivery { .. }) {
-                    match self.preview.show_streaming(session_id, "", "", None, true) {
+                    match self
+                        .preview
+                        .show_streaming(session_id.into(), "", "", None, true)
+                    {
                         Ok(()) => {
                             self.start_error = Some(session_id);
                             self.preview.show_error("无法启动录音，请检查麦克风和录音权限。\n按 Esc 关闭或重新开始录音。", false);
@@ -775,7 +818,7 @@ impl ListenerApplication {
             gate: gate.clone(),
             stop: Some(stop.clone()),
             commands: Some(commands.clone()),
-            stopped_at: None,
+            selectable_since,
             stop_captured: false,
         });
         self.spawn_delivery_worker(session_id, gate, (stop, receiver), (commands, events));
@@ -804,7 +847,6 @@ impl ListenerApplication {
     /// Stop the recorder immediately and leave the state machine in `Stopping`
     /// while convergence, cleanup, and delivery run away from the native event loop.
     fn stop_session(&mut self, session_id: SessionId) -> Option<SessionEvent> {
-        let stopped_at = Instant::now();
         match self.recorder.stop_recording(session_id) {
             RecorderStopOutcome::Stopped {
                 session_id,
@@ -823,7 +865,7 @@ impl ListenerApplication {
                     self.output.archive_chunk(session_id, &chunk);
                     self.orchestrator.on_chunk_ready(session_id, chunk);
                 }
-                self.spawn_finalization(session_id, stopped_at);
+                self.spawn_finalization(session_id);
                 None
             }
             RecorderStopOutcome::StillRecording { session_id, error } => {
@@ -833,18 +875,17 @@ impl ListenerApplication {
             RecorderStopOutcome::NotRecording {
                 requested_session_id,
             } => {
-                self.spawn_finalization(requested_session_id, stopped_at);
+                self.spawn_finalization(requested_session_id);
                 None
             }
         }
     }
 
-    fn spawn_finalization(&mut self, session_id: SessionId, stopped_at: Instant) {
+    fn spawn_finalization(&mut self, session_id: SessionId) {
         if let Some(task) = &mut self.finalization
             && task.session_id == session_id
             && let Some(stop) = task.stop.take()
         {
-            task.stopped_at = Some(stopped_at);
             if let Some(commands) = &task.commands {
                 let _ = commands.send(PreviewCommand::Stop);
             }
@@ -862,7 +903,7 @@ impl ListenerApplication {
                     gate: Arc::new(FinalizationGate::new()),
                     stop: None,
                     commands: None,
-                    stopped_at: Some(stopped_at),
+                    selectable_since: Instant::now(),
                     stop_captured: false,
                 });
                 let finalize = sink.take_finalizer(session_id);
@@ -930,8 +971,11 @@ impl ListenerApplication {
                     &gate,
                     (commands, events),
                     |stage| match stage {
-                        CaptureStage::Start | CaptureStage::Stop => NativeTarget::capture(),
-                        CaptureStage::Click(point) => NativeTarget::capture_after_click(point),
+                        CaptureStage::Start => NativeTarget::capture(),
+                        CaptureStage::Stop => NativeTarget::capture_at_stop(),
+                        CaptureStage::Click(point, occurred_at) => {
+                            NativeTarget::capture_after_click(point, occurred_at)
+                        }
                     },
                     &notify,
                 );
@@ -1002,15 +1046,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::core::recording_session::{RecordingSessionMachine, RecordingState, SessionEvent};
     use crate::input::typer::TextTyper;
+    use crate::platform::ValidatedFocus;
     use crate::session::SessionId;
     use crate::transcriber::TranscribeError;
 
     use super::{
-        FinalizationGate, FinalizationTask, PendingRestart, StreamingPreview,
+        DestinationRevision, FinalizationGate, FinalizationTask, PendingRestart, StreamingPreview,
         finalization_completion_event, spawn_finalization_worker, take_pending_restart_event,
     };
 
@@ -1051,7 +1096,7 @@ mod tests {
         let mut stream = StreamingPreview {
             session_id: SessionId(1),
             progress: crate::dictation::Progress::new(|| {}),
-            destination: Some(("saved editor".into(), None)),
+            destination: Some((DestinationRevision::default(), "saved editor".into(), None)),
             shown: false,
         };
         let mut visible = None;
@@ -1064,7 +1109,7 @@ mod tests {
             ("", Some("")),
             ("后续识别正文", Some("后续识别正文")),
         ] {
-            stream.render(snapshot, |shown, destination, anchor| {
+            stream.render(snapshot, |shown, _, destination, anchor| {
                 assert_eq!(
                     shown,
                     visible.is_some(),
@@ -1248,7 +1293,7 @@ mod tests {
 
     struct CountingTyper(AtomicUsize);
 
-    impl TextTyper for CountingTyper {
+    impl TextTyper<ValidatedFocus> for CountingTyper {
         fn type_text(&self, _text: &str) -> anyhow::Result<()> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -1260,7 +1305,7 @@ mod tests {
         release: Arc<Barrier>,
     }
 
-    impl TextTyper for BlockingTyper {
+    impl TextTyper<ValidatedFocus> for BlockingTyper {
         fn type_text(&self, _text: &str) -> anyhow::Result<()> {
             self.entered.wait();
             self.release.wait();
@@ -1283,7 +1328,7 @@ mod tests {
         let delivery_gate = Arc::clone(&gate);
         let delivery = thread::spawn(move || {
             delivery_gate
-                .type_text_if_active(typer.as_ref(), "ready result", &|| Ok(()))
+                .type_text_if_active(typer.as_ref(), "ready result", &|| Ok(Default::default()))
                 .unwrap()
         });
         entered.wait();
@@ -1304,7 +1349,7 @@ mod tests {
         let late_typer = CountingTyper(AtomicUsize::new(0));
         assert!(
             !gate
-                .type_text_if_active(&late_typer, "late result", &|| Ok(()))
+                .type_text_if_active(&late_typer, "late result", &|| Ok(Default::default()))
                 .unwrap()
         );
         assert_eq!(late_typer.0.load(Ordering::Relaxed), 0);
@@ -1416,7 +1461,10 @@ mod tests {
                             if matches!(handoff, Handoff::CancelledCommand) {
                                 gate.cancel();
                                 commands
-                                    .send(PreviewCommand::Confirm("stale".into()))
+                                    .send(PreviewCommand::Confirm {
+                                        text: "stale".into(),
+                                        revision: DestinationRevision::default(),
+                                    })
                                     .unwrap();
                             }
                             !matches!(handoff, Handoff::RejectedReady)
@@ -1454,7 +1502,7 @@ mod tests {
             gate: Arc::new(FinalizationGate::new()),
             stop: None,
             commands: None,
-            stopped_at: None,
+            selectable_since: Instant::now(),
             stop_captured: false,
         });
         let stale_event = finalization_completion_event(&mut finalization, stale_session_id);

@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+use std::time::Instant;
 
 use anyhow::Result;
 use tracing::{debug, error};
@@ -11,12 +12,14 @@ use tracing::{debug, error};
 pub(super) use crate::core::recognition::FinalizedTranscription as PreviewTranscription;
 use crate::history::HistoryStore;
 use crate::input::typer::TextTyper;
-use crate::platform::{DeliveryTarget, PreviewRect};
+use crate::platform::ValidatedFocus;
+use crate::platform::{DeliveryTarget, DestinationRevision, PreviewRect};
 use crate::session::SessionId;
 
 #[derive(Debug, Clone)]
 pub(super) enum PreviewUpdate {
     Destination {
+        revision: DestinationRevision,
         session_id: SessionId,
         destination: String,
         anchor: Option<PreviewRect>,
@@ -24,6 +27,7 @@ pub(super) enum PreviewUpdate {
         stopped: bool,
     },
     Ready {
+        revision: DestinationRevision,
         session_id: SessionId,
         text: String,
         destination: String,
@@ -43,9 +47,12 @@ pub(super) enum PreviewUpdate {
 #[derive(Debug)]
 pub(super) enum PreviewCommand {
     Stop,
-    SelectAt((f64, f64)),
+    SelectAt((f64, f64), Instant),
     Transcribed(Option<PreviewTranscription>),
-    Confirm(String),
+    Confirm {
+        text: String,
+        revision: DestinationRevision,
+    },
     Cancel,
 }
 
@@ -53,7 +60,7 @@ pub(super) enum PreviewCommand {
 pub(super) enum CaptureStage {
     Start,
     Stop,
-    Click((f64, f64)),
+    Click((f64, f64), Instant),
 }
 
 enum ConfirmationPhase {
@@ -115,6 +122,10 @@ impl PendingPreview {
         true
     }
 
+    pub(super) fn accepts_selection(&self) -> bool {
+        matches!(self.phase, ConfirmationPhase::Ready)
+    }
+
     pub(super) fn is_busy(&self) -> bool {
         matches!(self.phase, ConfirmationPhase::Processing)
     }
@@ -171,9 +182,9 @@ impl FinalizationGate {
 
     pub(super) fn type_text_if_active(
         &self,
-        typer: &dyn TextTyper,
+        typer: &dyn TextTyper<ValidatedFocus>,
         text: &str,
-        validate: &dyn Fn() -> Result<()>,
+        validate: &dyn Fn() -> Result<ValidatedFocus>,
     ) -> Result<bool> {
         if self.is_cancelled() {
             return Ok(false);
@@ -189,7 +200,7 @@ impl FinalizationGate {
 /// Commits only on explicit confirmation. The worker owns its native destination
 /// throughout preview, retries and delivery, without moving native objects between threads.
 pub(super) fn confirm_delivery(
-    typer: &dyn TextTyper,
+    typer: &dyn TextTyper<ValidatedFocus>,
     target: &dyn DeliveryTarget,
     text: &str,
     history: Option<&HistoryStore>,
@@ -217,14 +228,14 @@ pub(super) fn confirm_delivery(
             Err(error) => tracing::error!(%error, "Failed to persist confirmed transcription"),
         }
     }
-    gate.type_text_if_active(typer, text, &|| target.validate())
+    gate.type_text_if_active(typer, text, &|| target.validate_for_write())
 }
 
 /// Runs the same three capture stages for HTTP and Realtime, independently of recognition.
 /// Only the owning worker sees native targets; the UI receives destination metadata.
 pub(super) fn run_preview_session<T: DeliveryTarget>(
     session_id: SessionId,
-    typer: &dyn TextTyper,
+    typer: &dyn TextTyper<ValidatedFocus>,
     history: Option<&HistoryStore>,
     gate: &FinalizationGate,
     (commands, receiver): (mpsc::Sender<PreviewCommand>, mpsc::Receiver<PreviewCommand>),
@@ -248,34 +259,27 @@ pub(super) fn run_preview_session<T: DeliveryTarget>(
         }
         match command {
             PreviewCommand::Stop if !stopped => {
-                if session.can_select() {
-                    let candidate = capture(CaptureStage::Stop);
-                    if gate.is_cancelled() {
-                        return;
-                    }
-                    session.consider(candidate);
+                let candidate = capture(CaptureStage::Stop);
+                if gate.is_cancelled() {
+                    return;
                 }
+                session.consider(candidate, CaptureStage::Stop);
                 stopped = true;
-                // This acknowledgement must precede preview activation, even if neither
-                // capture found geometry. Centering does not close the click stage.
+                // Activation must wait for stop capture, even if the target didn't change.
                 if !session.publish_destination(true, notify) {
                     return;
                 }
             }
-            PreviewCommand::SelectAt(point) if stopped && session.can_select() => {
-                let candidate = capture(CaptureStage::Click(point));
+            PreviewCommand::SelectAt(point, occurred_at) if session.can_select() => {
+                let stage = CaptureStage::Click(point, occurred_at);
+                let candidate = capture(stage);
                 if gate.is_cancelled() {
                     return;
                 }
-                // An invalid click must not replace even a geometry-less legal target.
-                if candidate
-                    .as_ref()
-                    .is_ok_and(|target| target.preview_anchor().is_some())
+                if session.consider(candidate, stage)
+                    && !session.publish_destination(stopped, notify)
                 {
-                    session.consider(candidate);
-                    if !session.publish_destination(true, notify) {
-                        return;
-                    }
+                    return;
                 }
             }
             PreviewCommand::Transcribed(Some(transcription))
@@ -301,7 +305,7 @@ pub(super) fn run_preview_session<T: DeliveryTarget>(
 pub(super) fn wait_for_confirmation<T: DeliveryTarget>(
     session_id: SessionId,
     transcription: PreviewTranscription,
-    typer: &dyn TextTyper,
+    typer: &dyn TextTyper<ValidatedFocus>,
     history: Option<&HistoryStore>,
     gate: &FinalizationGate,
     capture: impl FnOnce() -> Result<T>,
@@ -322,13 +326,13 @@ pub(super) fn wait_for_confirmation<T: DeliveryTarget>(
 /// Unsuccessful exits restore the saved destination before publishing session completion.
 struct PreviewSession<'a, T: DeliveryTarget> {
     session_id: SessionId,
-    typer: &'a dyn TextTyper,
+    typer: &'a dyn TextTyper<ValidatedFocus>,
     history: Option<&'a HistoryStore>,
     gate: &'a FinalizationGate,
     target: Result<T>,
     transcription: Option<PreviewTranscription>,
     saved: Option<String>,
-    selection_open: bool,
+    revision: DestinationRevision,
     retry_allowed: bool,
     delivered: bool,
 }
@@ -336,7 +340,7 @@ struct PreviewSession<'a, T: DeliveryTarget> {
 impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
     fn new(
         session_id: SessionId,
-        typer: &'a dyn TextTyper,
+        typer: &'a dyn TextTyper<ValidatedFocus>,
         history: Option<&'a HistoryStore>,
         gate: &'a FinalizationGate,
         target: Result<T>,
@@ -349,7 +353,7 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
             target,
             transcription: None,
             saved: None,
-            selection_open: true,
+            revision: DestinationRevision::default(),
             retry_allowed: true,
             delivered: false,
         }
@@ -375,19 +379,29 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
     }
 
     fn can_select(&self) -> bool {
-        self.selection_open
-            && self.anchor().is_none()
-            && (self.transcription.is_none() || self.can_confirm())
+        self.retry_allowed && (self.transcription.is_none() || self.can_confirm())
     }
 
-    fn consider(&mut self, candidate: Result<T>) {
-        if self.target.is_err()
-            || candidate
-                .as_ref()
-                .is_ok_and(|target| target.preview_anchor().is_some())
+    /// Geometry is advisory. A newly verified editor can legitimately lack coordinates.
+    fn consider(&mut self, candidate: Result<T>, stage: CaptureStage) -> bool {
+        let candidate = match candidate {
+            Ok(target) => target,
+            Err(error) => {
+                debug!(%error, "No verified replacement input");
+                return false;
+            }
+        };
+        if let Ok(previous) = &self.target
+            && candidate.same_input(previous)
+            && (candidate.preview_anchor().is_none()
+                || (matches!(stage, CaptureStage::Stop)
+                    && candidate.preview_anchor() == self.anchor()))
         {
-            self.target = candidate;
+            return false;
         }
+        self.target = Ok(candidate);
+        self.revision.0 += 1;
+        true
     }
 
     fn warning(&self) -> Option<String> {
@@ -416,6 +430,7 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
             );
         }
         notify(PreviewUpdate::Destination {
+            revision: self.revision,
             session_id: self.session_id,
             destination: self.destination(),
             anchor: self.anchor(),
@@ -433,6 +448,7 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
         self.transcription = Some(transcription);
         !self.gate.is_cancelled()
             && notify(PreviewUpdate::Ready {
+                revision: self.revision,
                 session_id: self.session_id,
                 text: self
                     .transcription
@@ -460,13 +476,25 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
             PreviewCommand::Cancel => Break(()),
             // An error-only preview cannot acquire delivery capability from a
             // queued native callback carrying arbitrary nonempty text.
-            PreviewCommand::Confirm(_) if !self.can_confirm() || !self.retry_allowed => {
+            PreviewCommand::Confirm { .. } if !self.can_confirm() || !self.retry_allowed => {
                 Continue(())
             }
-            PreviewCommand::Confirm(text) => {
-                self.selection_open = false;
+            PreviewCommand::Confirm { text, revision } => {
                 if text.trim().is_empty() {
                     return Break(());
+                }
+                // A click can still be undergoing native hit testing when Enter is released.
+                if revision != self.revision {
+                    if !self.publish_destination(true, notify)
+                        || !notify(PreviewUpdate::DeliveryFailed {
+                            session_id: self.session_id,
+                            error: "输入目标已更新，请核对气泡位置后再次确认。".into(),
+                            retry_allowed: true,
+                        })
+                    {
+                        return Break(());
+                    }
+                    return Continue(());
                 }
                 #[cfg(feature = "diagnostic-logs")]
                 if let Some(sample) = &self.gate.sample
@@ -521,7 +549,11 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
                             !error.is::<crate::input::typer::PartialTextDelivery>();
                         if !notify(PreviewUpdate::DeliveryFailed {
                             session_id: self.session_id,
-                            error: error.to_string(),
+                            error: if self.retry_allowed {
+                                format!("{error}。可重新点击输入框，再回到气泡确认。")
+                            } else {
+                                error.to_string()
+                            },
                             retry_allowed: self.retry_allowed,
                         }) {
                             return Break(());
@@ -575,10 +607,17 @@ mod tests {
         }
     }
 
+    fn confirm_initial(text: &str) -> PreviewCommand {
+        PreviewCommand::Confirm {
+            text: text.into(),
+            revision: DestinationRevision::default(),
+        }
+    }
+
     struct RetryingTyper(std::sync::Mutex<usize>, HistoryStore);
 
     #[test]
-    fn recording_stages_keep_the_first_position_and_deliver_to_its_target() {
+    fn recording_stages_follow_the_last_verified_input_and_deliver_once() {
         use std::rc::Rc;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
@@ -590,6 +629,9 @@ mod tests {
             _owner: Rc<()>,
         }
         impl DeliveryTarget for Positioned {
+            fn same_input(&self, other: &Self) -> bool {
+                self.name == other.name
+            }
             fn name(&self) -> String {
                 self.name.into()
             }
@@ -609,7 +651,7 @@ mod tests {
             focus: Arc<Mutex<Option<&'static str>>>,
             delivered: Arc<Mutex<Vec<(&'static str, String)>>>,
         }
-        impl TextTyper for RecordingTyper {
+        impl TextTyper<ValidatedFocus> for RecordingTyper {
             fn type_text(&self, text: &str) -> Result<()> {
                 self.delivered
                     .lock()
@@ -622,18 +664,13 @@ mod tests {
         let a = PreviewRect::new(125.0, 241.0, 1.0, 19.0).unwrap();
         let b = PreviewRect::new(-913.0, 57.0, 2.0, 23.0).unwrap();
         let c = PreviewRect::new(713.0, -216.0, 0.0, 17.0).unwrap();
-        // A tray session can have a legal window but no caret at either boundary.
-        // Clicking an input must still work before or after recognition is ready;
-        // once A/B/C wins, a later click on D must not redirect the edited result.
-        for (start, stop, click_before_ready, expected_name, expected_anchor) in [
-            (Some(Some(a)), Some(Some(b)), true, "A", a),
-            (Some(Some(a)), Some(Some(b)), false, "A", a),
-            (None, Some(Some(b)), false, "B", b),
-            (Some(None), Some(Some(b)), true, "B", b),
-            (Some(None), Some(None), true, "C", c),
-            (Some(None), Some(None), false, "C", c),
-            (None, None, true, "C", c),
-            (None, None, false, "C", c),
+        // A already had geometry, so both the recording click and the later
+        // switch in the editable preview used to be discarded.
+        for (start, stop, click_before_ready) in [
+            (Some(Some(a)), Some(("B", Some(b))), true),
+            (Some(Some(a)), None, false),
+            (None, Some(("B", None)), false),
+            (Some(None), Some(("C", None)), true),
         ] {
             let directory = tempdir().unwrap();
             let history = HistoryStore::at(directory.path().join("history.jsonl"), 4096);
@@ -658,10 +695,13 @@ mod tests {
                     |stage| {
                         let (name, anchor) = match stage {
                             CaptureStage::Start => ("A", start),
-                            CaptureStage::Stop => ("B", stop),
-                            CaptureStage::Click((1.0, 2.0)) => ("C", Some(Some(c))),
-                            CaptureStage::Click((3.0, 4.0)) => ("D", Some(Some(b))),
-                            CaptureStage::Click(_) => bail!("not an input click"),
+                            CaptureStage::Stop => {
+                                let (name, anchor) = stop.ok_or_else(|| anyhow::anyhow!("tray"))?;
+                                (name, Some(anchor))
+                            }
+                            CaptureStage::Click((1.0, 2.0), _) => ("C", Some(Some(c))),
+                            CaptureStage::Click((3.0, 4.0), _) => ("D", Some(Some(b))),
+                            CaptureStage::Click(..) => bail!("not an input click"),
                         };
                         Ok(Positioned {
                             name,
@@ -677,26 +717,66 @@ mod tests {
                 events.recv_timeout(Duration::from_secs(1)).unwrap(),
                 PreviewUpdate::Destination { stopped: false, .. }
             ));
-            commands.send(PreviewCommand::SelectAt((1.0, 2.0))).unwrap();
+            let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+            commands
+                .send(PreviewCommand::SelectAt((1.0, 2.0), Instant::now()))
+                .unwrap();
             commands.send(PreviewCommand::Stop).unwrap();
             let PreviewUpdate::Destination {
-                stopped, anchor, ..
-            } = events.recv_timeout(Duration::from_secs(1)).unwrap()
+                stopped,
+                anchor,
+                destination,
+                ..
+            } = next()
             else {
-                panic!("stop capture must finish before preview activation");
+                panic!()
+            };
+            assert!(!stopped, "recording click must relocate before stop");
+            assert_eq!((destination.as_str(), anchor), ("C", Some(c)));
+            let PreviewUpdate::Destination {
+                stopped,
+                anchor,
+                destination,
+                ..
+            } = next()
+            else {
+                panic!()
             };
             assert!(stopped);
-            assert_eq!(anchor, start.flatten().or(stop.flatten()));
+            let at_stop = match stop {
+                None | Some(("C", None)) => ("C", Some(c)),
+                Some(target) => target,
+            };
+            assert_eq!((destination.as_str(), anchor), at_stop);
 
-            let clicks = || {
+            let queue_clicks = || {
                 commands
-                    .send(PreviewCommand::SelectAt((-1.0, -1.0)))
+                    .send(PreviewCommand::SelectAt((3.0, 4.0), Instant::now()))
                     .unwrap();
-                commands.send(PreviewCommand::SelectAt((1.0, 2.0))).unwrap();
-                commands.send(PreviewCommand::SelectAt((3.0, 4.0))).unwrap();
+                commands
+                    .send(PreviewCommand::SelectAt((-1.0, -1.0), Instant::now()))
+                    .unwrap();
+            };
+            let receive_selection = || {
+                let PreviewUpdate::Destination {
+                    destination,
+                    anchor,
+                    warning,
+                    revision,
+                    ..
+                } = next()
+                else {
+                    panic!()
+                };
+                assert_eq!((destination.as_str(), anchor), ("D", Some(b)));
+                if !click_before_ready {
+                    assert_eq!(warning.as_deref(), Some("recognition warning"));
+                }
+                revision
             };
             if click_before_ready {
-                clicks();
+                queue_clicks();
+                receive_selection();
             }
             commands
                 .send(PreviewCommand::Transcribed(Some(
@@ -707,58 +787,81 @@ mod tests {
                         .into(),
                 )))
                 .unwrap();
-            loop {
-                if let PreviewUpdate::Ready {
-                    destination,
-                    anchor,
-                    warning,
-                    text,
-                    ..
-                } = events.recv_timeout(Duration::from_secs(1)).unwrap()
-                {
-                    assert_eq!(text, "recognition draft");
-                    assert!(warning.unwrap().contains("recognition warning"));
-                    if click_before_ready || expected_name != "C" {
-                        assert_eq!(destination, expected_name);
-                        assert_eq!(anchor, Some(expected_anchor));
-                    } else {
-                        assert_eq!(anchor, None, "Ready must not be a fourth capture");
-                    }
-                    break;
+            let PreviewUpdate::Ready {
+                destination,
+                anchor,
+                warning,
+                text,
+                revision,
+                ..
+            } = next()
+            else {
+                panic!()
+            };
+            assert_eq!(text, "recognition draft");
+            assert_eq!(warning.as_deref(), Some("recognition warning"));
+            assert_eq!(
+                (destination.as_str(), anchor),
+                if click_before_ready {
+                    ("D", Some(b))
+                } else {
+                    at_stop
                 }
-            }
-            if !click_before_ready {
-                clicks();
-            }
-            commands
-                .send(PreviewCommand::Confirm("edited final 🎙️".into()))
-                .unwrap();
-            worker.join().unwrap();
-            if !click_before_ready && expected_name == "C" {
-                let update = events.try_iter().find_map(|event| match event {
-                    PreviewUpdate::Destination {
-                        destination,
-                        anchor,
-                        warning,
-                        ..
-                    } => Some((destination, anchor, warning)),
-                    _ => None,
-                });
-                assert_eq!(
-                    update,
-                    Some(("C".into(), Some(c), Some("recognition warning".into())))
+            );
+            let revision = if click_before_ready {
+                revision
+            } else {
+                // The D update is ahead of Enter in the UI queue, but the native
+                // callback ran while the bubble still displayed the earlier selection.
+                use crate::platform::{DisplayedDestination, PreviewAction};
+                let displayed = DisplayedDestination {
+                    session_id: SessionId(27),
+                    revision,
+                };
+                queue_clicks();
+                let selected = receive_selection();
+                let release = displayed.event(PreviewAction::Confirm("unseen".into()));
+                let PreviewAction::Confirm(text) = release.action else {
+                    panic!()
+                };
+                commands
+                    .send(PreviewCommand::Confirm {
+                        text,
+                        revision: release.revision,
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(next(), PreviewUpdate::Destination { revision, .. } if revision == selected)
                 );
-            }
+                assert!(matches!(
+                    next(),
+                    PreviewUpdate::DeliveryFailed {
+                        retry_allowed: true,
+                        ..
+                    }
+                ));
+                assert!(delivered.lock().unwrap().is_empty());
+                assert!(history.load_recent().unwrap().is_empty());
+                selected
+            };
+            commands
+                .send(PreviewCommand::Confirm {
+                    text: "edited final 🎙️".into(),
+                    revision,
+                })
+                .unwrap();
+            assert!(matches!(next(), PreviewUpdate::HistorySaved(_)));
+            worker.join().unwrap();
             assert_eq!(
                 *delivered.lock().unwrap(),
-                [(expected_name, "edited final 🎙️".into())]
+                [("D", "edited final 🎙️".into())]
             );
             assert_eq!(history.load_recent().unwrap(), ["edited final 🎙️"]);
         }
     }
 
     #[test]
-    fn late_selection_cannot_revive_empty_cancelled_or_confirmed_previews() {
+    fn only_a_failed_unsent_confirmation_allows_reselection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Clone, Copy, Debug)]
@@ -793,15 +896,19 @@ mod tests {
                 Ok(())
             }
         }
-        struct PartialTyper(AtomicUsize);
-        impl TextTyper for PartialTyper {
+        struct RetryTyper(AtomicUsize, Case);
+        impl TextTyper<ValidatedFocus> for RetryTyper {
             fn type_text(&self, _: &str) -> Result<()> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Err(crate::input::typer::PartialTextDelivery.into())
+                if matches!(self.1, Case::PartialDelivery) {
+                    Err(crate::input::typer::PartialTextDelivery.into())
+                } else {
+                    Ok(())
+                }
             }
         }
         // A later valid input click cannot turn an error/cancelled preview into a
-        // deliverable one, redirect a failed confirmation, or repeat a partial paste.
+        // deliverable one or repeat a partial paste. A closed target is safe to replace.
         for case in [
             Case::Empty,
             Case::Cancelled,
@@ -812,7 +919,7 @@ mod tests {
         ] {
             let gate = FinalizationGate::new();
             let focused = Cell::new("none");
-            let typer = PartialTyper(AtomicUsize::new(0));
+            let typer = RetryTyper(AtomicUsize::new(0), case);
             let (commands, receiver) = mpsc::channel();
             commands.send(PreviewCommand::Stop).unwrap();
             commands
@@ -834,12 +941,20 @@ mod tests {
                 Case::ClosedTarget | Case::ConfirmationFailed | Case::PartialDelivery
             ) {
                 commands
-                    .send(PreviewCommand::Confirm("first confirmation".into()))
+                    .send(PreviewCommand::Confirm {
+                        text: "first confirmation".into(),
+                        revision: DestinationRevision(1),
+                    })
                     .unwrap();
             }
-            commands.send(PreviewCommand::SelectAt((1.0, 2.0))).unwrap();
             commands
-                .send(PreviewCommand::Confirm("stale confirmation".into()))
+                .send(PreviewCommand::SelectAt((1.0, 2.0), Instant::now()))
+                .unwrap();
+            commands
+                .send(PreviewCommand::Confirm {
+                    text: "retry".into(),
+                    revision: DestinationRevision(2),
+                })
                 .unwrap();
             commands.send(PreviewCommand::Cancel).unwrap();
             run_preview_session(
@@ -849,7 +964,7 @@ mod tests {
                 &gate,
                 (commands, receiver),
                 |stage| {
-                    let clicked = matches!(stage, CaptureStage::Click(_));
+                    let clicked = matches!(stage, CaptureStage::Click(..));
                     if clicked && matches!(case, Case::CancelledDuringClick) {
                         gate.cancel();
                     }
@@ -861,7 +976,8 @@ mod tests {
                         },
                         anchor: (clicked || matches!(case, Case::ClosedTarget))
                             .then(|| PreviewRect::new(113.0, 217.0, 1.0, 19.0).unwrap()),
-                        closed: matches!(case, Case::ClosedTarget | Case::ConfirmationFailed),
+                        closed: !clicked
+                            && matches!(case, Case::ClosedTarget | Case::ConfirmationFailed),
                         focused: &focused,
                     })
                 },
@@ -874,10 +990,19 @@ mod tests {
                     true
                 },
             );
-            assert_eq!(focused.get(), "original input", "{case:?}");
+            let replaced = matches!(case, Case::ClosedTarget | Case::ConfirmationFailed);
+            assert_eq!(
+                focused.get(),
+                if replaced {
+                    "late input"
+                } else {
+                    "original input"
+                },
+                "{case:?}"
+            );
             assert_eq!(
                 typer.0.load(Ordering::Relaxed),
-                usize::from(matches!(case, Case::PartialDelivery)),
+                usize::from(replaced || matches!(case, Case::PartialDelivery)),
                 "{case:?}"
             );
         }
@@ -903,7 +1028,7 @@ mod tests {
             }
         }
         struct UnusedTyper;
-        impl TextTyper for UnusedTyper {
+        impl TextTyper<ValidatedFocus> for UnusedTyper {
             fn type_text(&self, _: &str) -> Result<()> {
                 panic!("cancel must not type")
             }
@@ -936,7 +1061,7 @@ mod tests {
         assert!(restored.get());
     }
 
-    impl TextTyper for RetryingTyper {
+    impl TextTyper<ValidatedFocus> for RetryingTyper {
         fn type_text(&self, _: &str) -> Result<()> {
             assert!(
                 !self.1.load_recent().unwrap().is_empty(),
@@ -1031,9 +1156,7 @@ mod tests {
         else {
             panic!("expected preview");
         };
-        commands
-            .send(PreviewCommand::Confirm("首次修改".into()))
-            .unwrap();
+        commands.send(confirm_initial("首次修改")).unwrap();
         while !matches!(
             events
                 .recv_timeout(std::time::Duration::from_secs(1))
@@ -1045,7 +1168,7 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         commands
-            .send(PreviewCommand::Confirm("最终修改 🎙️\nViberWhisper".into()))
+            .send(confirm_initial("最终修改 🎙️\nViberWhisper"))
             .unwrap();
         let feedback = tokio::time::timeout(std::time::Duration::from_secs(1), &mut feedback)
             .await
@@ -1151,13 +1274,16 @@ mod tests {
         assert!(!pending.begin(SessionId(6)));
         assert!(!pending.begin_cancel(SessionId(6)));
         assert!(pending.begin(SessionId(7)));
+        assert!(!pending.accepts_selection());
         assert!(!pending.begin(SessionId(7)));
         assert!(!pending.begin_cancel(SessionId(7)));
         pending.failed(SessionId(6), true);
         assert!(!pending.begin(SessionId(7)));
         pending.failed(SessionId(7), true);
+        assert!(pending.accepts_selection());
         assert!(pending.begin(SessionId(7)));
         pending.failed(SessionId(7), false);
+        assert!(!pending.accepts_selection());
         assert!(!pending.begin(SessionId(7)));
         assert!(!pending.begin_cancel(SessionId(6)));
         assert!(pending.begin_cancel(SessionId(7)));
@@ -1168,6 +1294,7 @@ mod tests {
         let (error_commands, _) = mpsc::channel();
         let mut error_only = PendingPreview::new_error_only(SessionId(8), error_commands);
         assert!(error_only.is_error_only());
+        assert!(!error_only.accepts_selection());
         assert!(!error_only.begin(SessionId(8)));
         assert!(error_only.begin_cancel(SessionId(8)));
         assert!(!error_only.is_error_only());
@@ -1181,7 +1308,7 @@ mod tests {
             gate: &'a FinalizationGate,
             calls: std::sync::atomic::AtomicUsize,
         }
-        impl TextTyper for SettlingTyper<'_> {
+        impl TextTyper<ValidatedFocus> for SettlingTyper<'_> {
             fn type_text(&self, _: &str) -> Result<()> {
                 self.calls
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1190,7 +1317,7 @@ mod tests {
             fn type_text_checked(
                 &self,
                 text: &str,
-                validate: &dyn Fn() -> Result<()>,
+                validate: &dyn Fn() -> Result<ValidatedFocus>,
             ) -> Result<()> {
                 self.gate.cancel(); // Mock the exit received during the native focus delay.
                 validate()?;
@@ -1224,7 +1351,7 @@ mod tests {
         // recognition is ready; cancelling that preview must leave history untouched.
         use std::sync::{Arc, Mutex};
         struct CountingTyper(Mutex<Vec<String>>);
-        impl TextTyper for CountingTyper {
+        impl TextTyper<ValidatedFocus> for CountingTyper {
             fn type_text(&self, text: &str) -> Result<()> {
                 self.0.lock().unwrap().push(text.to_owned());
                 Ok(())
@@ -1235,14 +1362,11 @@ mod tests {
         // callback supplies a nonempty edit. Only cancellation may finish it.
         for (candidate, command) in [
             ("candidate", PreviewCommand::Cancel),
-            (
-                "candidate",
-                PreviewCommand::Confirm("修改后的文字 🎙️".into()),
-            ),
-            ("candidate", PreviewCommand::Confirm(" \n".into())),
+            ("candidate", confirm_initial("修改后的文字 🎙️")),
+            ("candidate", confirm_initial(" \n")),
             ("", PreviewCommand::Cancel),
-            ("", PreviewCommand::Confirm("不能投递的提示".into())),
-            (" \n", PreviewCommand::Confirm("不能投递的提示".into())),
+            ("", confirm_initial("不能投递的提示")),
+            (" \n", confirm_initial("不能投递的提示")),
         ] {
             let directory = tempdir().unwrap();
             let history = HistoryStore::at(directory.path().join("history.jsonl"), 4096);
@@ -1275,7 +1399,7 @@ mod tests {
             assert!(typer.0.lock().unwrap().is_empty());
             assert!(history.load_recent().unwrap().is_empty());
             let expected = match &command {
-                PreviewCommand::Confirm(text)
+                PreviewCommand::Confirm { text, .. }
                     if !candidate.trim().is_empty() && !text.trim().is_empty() =>
                 {
                     vec![text.clone()]
@@ -1303,7 +1427,7 @@ mod tests {
     fn unrelated_errors_and_canceled_confirmation_do_not_request_permission_guidance() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct FailingTyper(AtomicUsize);
-        impl TextTyper for FailingTyper {
+        impl TextTyper<ValidatedFocus> for FailingTyper {
             fn type_text(&self, _: &str) -> Result<()> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 bail!("Accessibility permission is required")
@@ -1331,9 +1455,7 @@ mod tests {
                 &|event| {
                     match event {
                         PreviewUpdate::Ready { commands, .. } => {
-                            commands
-                                .send(PreviewCommand::Confirm("candidate".into()))
-                                .unwrap();
+                            commands.send(confirm_initial("candidate")).unwrap();
                             if cancelled {
                                 gate.cancel();
                             }
@@ -1380,7 +1502,7 @@ mod tests {
             }
         }
         struct MustNotType;
-        impl TextTyper for MustNotType {
+        impl TextTyper<ValidatedFocus> for MustNotType {
             fn type_text(&self, _: &str) -> Result<()> {
                 panic!("permission denial must prevent injection");
             }
@@ -1408,9 +1530,7 @@ mod tests {
                 &|event| {
                     match event {
                         PreviewUpdate::Ready { commands, .. } => {
-                            commands
-                                .send(PreviewCommand::Confirm("candidate".into()))
-                                .unwrap();
+                            commands.send(confirm_initial("candidate")).unwrap();
                         }
                         PreviewUpdate::PermissionRequired => guidance.set(guidance.get() + 1),
                         PreviewUpdate::DeliveryFailed { .. } => {
@@ -1453,7 +1573,7 @@ mod tests {
             focused: Arc<AtomicBool>,
             calls: AtomicUsize,
         }
-        impl TextTyper for SwitchingTyper {
+        impl TextTyper<ValidatedFocus> for SwitchingTyper {
             fn type_text(&self, _: &str) -> Result<()> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -1461,7 +1581,7 @@ mod tests {
             fn type_text_checked(
                 &self,
                 text: &str,
-                validate: &dyn Fn() -> Result<()>,
+                validate: &dyn Fn() -> Result<ValidatedFocus>,
             ) -> Result<()> {
                 self.focused.store(false, Ordering::Relaxed);
                 validate()?;

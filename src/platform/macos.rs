@@ -9,6 +9,7 @@ use super::backend::{HotkeyFilter, PlatformBackend};
 use crate::input::hotkey::HotkeyPolicy;
 use crate::input::tray::TrayPolicy;
 use crate::input::typer::TextTyper;
+use crate::platform::ValidatedFocus;
 use tracing::{debug, info};
 
 mod accessibility;
@@ -44,7 +45,7 @@ impl PlatformBackend for MacBackend {
     type Hotkeys = MacHotkeys;
     type Tray = MacTray;
 
-    fn text_typer_and_hotkey_filter() -> (Arc<dyn TextTyper>, HotkeyFilter) {
+    fn text_typer_and_hotkey_filter() -> (Arc<dyn TextTyper<ValidatedFocus>>, HotkeyFilter) {
         let (typer, filter) = MacTyper::new();
         (Arc::new(typer), Box::new(filter))
     }
@@ -151,7 +152,9 @@ enum AccessibilityInsert {
 enum AccessibilityError {
     PermissionDenied,
     NoFocusedElement,
+    FocusChanged,
     SecureControl,
+    UncertainAssignment(i32),
     Native { operation: &'static str, code: i32 },
     UnexpectedType { operation: &'static str },
 }
@@ -160,7 +163,11 @@ impl std::fmt::Display for AccessibilityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PermissionDenied => formatter.write_str("Accessibility permission is required"),
+            Self::FocusChanged => formatter.write_str("原输入框已变化，请重新选择输入框"),
             Self::NoFocusedElement => formatter.write_str("no focused Accessibility element"),
+            Self::UncertainAssignment(code) => {
+                write!(formatter, "AX assignment outcome unknown ({code})")
+            }
             Self::SecureControl => {
                 formatter.write_str("refusing to inject text into a secure control")
             }
@@ -303,15 +310,15 @@ impl MacTyper {
     }
 }
 
-impl TextTyper for MacTyper {
+impl TextTyper<ValidatedFocus> for MacTyper {
     fn type_text(&self, text: &str) -> AnyhowResult<()> {
-        self.type_text_checked(text, &|| Ok(()))
+        self.type_text_checked(text, &|| Ok(Default::default()))
     }
 
     fn type_text_checked(
         &self,
         text: &str,
-        validate: &dyn Fn() -> AnyhowResult<()>,
+        validate: &dyn Fn() -> AnyhowResult<ValidatedFocus>,
     ) -> AnyhowResult<()> {
         if text.is_empty() {
             return Ok(());
@@ -323,15 +330,27 @@ impl TextTyper for MacTyper {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::thread::sleep(Duration::from_millis(100));
-        validate()?;
+        let expected = validate()?;
 
         let outcome = objc2::rc::autoreleasepool(|_| {
             route_injection(
                 text,
                 &application::NativeFrontmostApplication,
-                &accessibility::NativeAccessibility,
+                &accessibility::NativeAccessibility {
+                    expected: expected.element.as_deref(),
+                },
                 &self.paste,
             )
+        })
+        .map_err(|error| {
+            if matches!(
+                error,
+                MacInjectionError::Accessibility(AccessibilityError::UncertainAssignment(_))
+            ) {
+                anyhow::Error::new(error).context(crate::input::typer::PartialTextDelivery)
+            } else {
+                anyhow::Error::new(error)
+            }
         })?;
         match outcome {
             InjectionOutcome::Noop => {}

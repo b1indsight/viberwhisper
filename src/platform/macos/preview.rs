@@ -22,10 +22,9 @@ use objc2_foundation::{
 use super::AccessibilityError;
 use super::accessibility::{copy_attribute, native_error, validated_focused_element};
 use crate::platform::preview::{
-    ConfirmationKey, DeliveryTarget, PreviewAction, PreviewEvent, PreviewKey, PreviewNotify,
-    PreviewRect, TextPatch, wait_for_activation,
+    ConfirmationKey, DeliveryTarget, DisplayedDestination, PreviewAction, PreviewKey,
+    PreviewNotify, PreviewRect, TextPatch, wait_for_activation, wait_for_click,
 };
-use crate::session::SessionId;
 
 mod position;
 
@@ -37,6 +36,7 @@ pub(crate) struct NativeTarget {
     application: Retained<NSRunningApplication>,
     window: CFRetained<AXUIElement>,
     element: Option<CFRetained<AXUIElement>>,
+    verified_editor: bool,
     anchor: Option<PreviewRect>,
 }
 
@@ -62,23 +62,40 @@ impl NativeTarget {
         objc2::rc::autoreleasepool(|_| {
             let mut target = Self::capture_focused()?;
             target.anchor = position::capture_anchor(target.element.as_deref());
+            // Initial capture still supports applications exposing only a paste destination.
+            target.verified_editor = target
+                .element
+                .as_deref()
+                .is_some_and(|element| position::require_editable(element).is_ok());
             Ok(target)
         })
+    }
+
+    /// Re-sample keyboard focus before the preview activates, including Tab switches.
+    pub(crate) fn capture_at_stop() -> Result<Self> {
+        let target = Self::capture()?;
+        ensure!(target.verified_editor, "未找到可编辑的输入框");
+        target.validate()?;
+        Ok(target)
     }
 
     /// Hit-test the release point without activating or assigning any AX attributes.
     /// Retry only this event's focused-input correspondence, since the mouse callback
     /// may run before the clicked application's input queue processes it.
-    pub(crate) fn capture_after_click(point: (f64, f64)) -> Result<Self> {
+    pub(crate) fn capture_after_click(
+        point: (f64, f64),
+        occurred_at: std::time::Instant,
+    ) -> Result<Self> {
         objc2::rc::autoreleasepool(|_| {
             let mut captured = None;
-            wait_for_activation(|| {
+            wait_for_click(occurred_at, || {
                 let mut target = Self::capture_focused()?;
                 let element = target
                     .element
                     .as_deref()
                     .ok_or_else(|| anyhow!("点击位置没有输入焦点"))?;
-                target.anchor = Some(position::capture_after_click(element, point)?);
+                target.anchor = position::capture_after_click(element, point)?;
+                target.verified_editor = true;
                 target.validate()?;
                 captured = Some(target);
                 Ok(())
@@ -105,12 +122,21 @@ impl NativeTarget {
             application,
             window,
             element,
+            verified_editor: false,
             anchor: None,
         })
     }
 }
 
 impl DeliveryTarget for NativeTarget {
+    fn same_input(&self, other: &Self) -> bool {
+        self.verified_editor
+            && other.verified_editor
+            && self.application.processIdentifier() == other.application.processIdentifier()
+            && *self.window == *other.window
+            && self.element.as_deref() == other.element.as_deref()
+    }
+
     fn scene_key(&self) -> Option<u64> {
         let title = copy_attribute(
             &self.window,
@@ -188,6 +214,13 @@ impl DeliveryTarget for NativeTarget {
         })
     }
 
+    fn validate_for_write(&self) -> Result<super::ValidatedFocus> {
+        self.validate()?;
+        Ok(super::ValidatedFocus {
+            element: self.element.clone(),
+        })
+    }
+
     fn validate(&self) -> Result<()> {
         objc2::rc::autoreleasepool(|_| {
             let active = NSWorkspace::sharedWorkspace()
@@ -208,6 +241,9 @@ impl DeliveryTarget for NativeTarget {
                     *focused == **expected,
                     "原输入框已变化，请复制文字后手动输入"
                 );
+                if self.verified_editor {
+                    position::require_editable(&focused)?;
+                }
             }
             Ok(())
         })
@@ -216,7 +252,7 @@ impl DeliveryTarget for NativeTarget {
 
 struct WindowState {
     notify: PreviewNotify,
-    session_id: Cell<Option<SessionId>>,
+    displayed: Cell<Option<DisplayedDestination>>,
     keys: RefCell<ConfirmationKey>,
     text: Retained<NSTextView>,
     status: Retained<NSTextField>,
@@ -477,8 +513,8 @@ impl PreviewWindow {
         self.notify(action);
     }
     fn notify(&self, action: PreviewAction) {
-        if let Some(session_id) = self.ivars().session_id.get() {
-            (self.ivars().notify)(PreviewEvent { session_id, action });
+        if let Some(displayed) = self.ivars().displayed.get() {
+            (self.ivars().notify)(displayed.event(action));
         }
     }
 
@@ -615,7 +651,7 @@ impl NativePreview {
         content.addSubview(&scroll);
         let this = PreviewWindow::alloc(mtm).set_ivars(WindowState {
             notify: self.notify.take().expect("preview is created once"),
-            session_id: Cell::new(None),
+            displayed: Cell::new(None),
             keys: RefCell::new(ConfirmationKey::default()),
             text: text.clone(),
             status,
@@ -654,7 +690,7 @@ impl NativePreview {
 
     pub(crate) fn show(
         &mut self,
-        session_id: SessionId,
+        displayed: DisplayedDestination,
         text: &str,
         destination: &str,
         anchor: Option<PreviewRect>,
@@ -664,7 +700,7 @@ impl NativePreview {
             self.create()?;
         }
         let window = self.window.as_ref().expect("created window");
-        window.ivars().session_id.set(Some(session_id));
+        window.ivars().displayed.set(Some(displayed));
         window.ivars().anchor.set(anchor);
         window.ivars().last_origin.set(None);
         window.ivars().keys.borrow_mut().reset();
@@ -689,7 +725,7 @@ impl NativePreview {
 
     pub(crate) fn show_streaming(
         &mut self,
-        session_id: SessionId,
+        displayed: DisplayedDestination,
         text: &str,
         destination: &str,
         anchor: Option<PreviewRect>,
@@ -700,7 +736,7 @@ impl NativePreview {
         }
         let window = self.window.as_ref().expect("created window");
         let state = window.ivars();
-        state.session_id.set(Some(session_id));
+        state.displayed.set(Some(displayed));
         state.anchor.set(anchor);
         state.last_origin.set(None);
         state.keys.borrow_mut().reset();
@@ -734,8 +770,9 @@ impl NativePreview {
     /// show/show_streaming here: both replace the native editor's current contents.
     pub(crate) fn relocate(
         &mut self,
+        displayed: DisplayedDestination,
         destination: &str,
-        anchor: PreviewRect,
+        anchor: Option<PreviewRect>,
         warning: Option<&str>,
     ) -> Result<()> {
         let window = self
@@ -743,10 +780,13 @@ impl NativePreview {
             .as_ref()
             .ok_or_else(|| anyhow!("预览窗口尚未创建"))?;
         let state = window.ivars();
-        ensure!(state.session_id.get().is_some(), "预览会话已结束");
+        ensure!(state.displayed.get().is_some(), "预览会话已结束");
         let selection = state.text.selectedRange();
         let visible = state.scroll.documentVisibleRect().origin;
-        state.anchor.set(Some(anchor));
+        if state.displayed.get() == Some(displayed) {
+            return Ok(());
+        }
+        state.anchor.set(anchor);
         // A user may have moved the previously centered bubble. That old origin is not
         // evidence against the newly qualified anchor supplied by this click.
         state.last_origin.set(None);
@@ -754,10 +794,15 @@ impl NativePreview {
             "ViberWhisper · {destination}"
         )));
         window.set_message(warning);
+        if anchor.is_none() {
+            window.center();
+            state.last_origin.set(Some(window.frame().origin));
+        }
         if state.text.selectedRange() != selection {
             state.text.setSelectedRange(selection);
         }
         state.text.scrollPoint(visible);
+        state.displayed.set(Some(displayed));
         Ok(())
     }
 
@@ -808,6 +853,20 @@ impl NativePreview {
             }
         }
     }
+    /// Filter the bubble before a queued confirmation can hide it and expose another editor.
+    pub(crate) fn hit_test(&self, (x, y): (f64, f64)) -> bool {
+        let Some(window) = self.window.as_ref().filter(|w| w.isVisible()) else {
+            return false;
+        };
+        let Some(primary) = NSScreen::screens(window.mtm()).firstObject() else {
+            return false;
+        };
+        let frame = primary.frame();
+        let point = NSPoint::new(x, frame.origin.y + frame.size.height - y);
+        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, window.mtm())
+            == window.windowNumber()
+    }
+
     pub(crate) fn hide(&self) {
         if let Some(window) = &self.window {
             window.orderOut(None);
@@ -815,7 +874,7 @@ impl NativePreview {
     }
     pub(crate) fn close(&mut self) {
         if let Some(window) = &self.window {
-            window.ivars().session_id.set(None);
+            window.ivars().displayed.set(None);
             window.ivars().anchor.set(None);
             window.ivars().last_origin.set(None);
             window.ivars().keys.borrow_mut().reset();

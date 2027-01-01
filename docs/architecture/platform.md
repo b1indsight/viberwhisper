@@ -170,8 +170,15 @@ Objective-C autorelease pool, classifies the frontmost bundle with
    `AXSelectedText`: Chromium can accept that AX call while only queueing an asynchronous renderer
    action that does not update the page.
 
+When the system-wide AX focus lookup returns `CannotComplete`, the worker retries against
+the same frontmost application. A failed retry or changed application prevents delivery.
+When the target has an AX element, the writer compares each fresh lookup against that
+element. A missing or different element also blocks Chromium paste.
+An AppKit editor without `AXEnabled` must expose writable `AXSelectedText` to qualify for
+a switch. An explicit disabled state always rejects the switch.
+
 Missing Accessibility trust, secure controls exposed through AX, invalid AX objects, type
-mismatches, and messaging failures are hard errors. A missing focused element remains a hard error
+mismatches, and unresolved messaging failures are hard errors. A missing focused element remains a hard error
 outside an identified Chromium-family browser. When Chromium hides its entire focused web subtree,
 macOS cannot distinguish an ordinary DOM editor from a password editor without activating renderer
 accessibility; the paste route then has the same destination boundary as a user-issued Cmd+V.
@@ -291,17 +298,15 @@ bubble to the nearest monitor work area. AX/Win32 coordinates share a top-left c
 AppKit placement converts using the primary screen's height. Resizing reuses the captured anchor.
 On macOS, a manual/system move detaches that anchor and preserves the chosen top/center position.
 Native target objects stay on the worker; only checked numeric rectangles enter UI events.
-Both recognition modes use the same start/stop/post-stop-click priority. A missing anchor may be
-filled after the bubble is already visible: `relocate` updates destination metadata, its warning
-and placement without replacing text or resetting selection, scroll, undo or focus. A centered
-bubble remains eligible for this update; an earlier valid anchor cannot be replaced by a later click.
+Both recognition modes accept input changes during recording and after stop. The latest
+verified input replaces the previous target together with its optional anchor. A new editor
+without geometry centers the bubble. If the same editor loses its coordinates during the stop
+check, its previous anchor stays valid. Relocation preserves native editing state and focus.
 
-Post-stop click capture uses the point saved in the global button-release callback. Windows UIA
-hit testing must match the focused editable element; macOS performs the equivalent AX point/focus
-check. This rejects a button/tray click that leaves an old text field focused and permits input
-changes within one browser window. Bounded rechecks wait for native focus; identical samples or
-an elapsed delay alone do not authorize the candidate. No mouse point is treated as a text caret.
-The ordinary caret/control geometry sources and final destination-validation scope are unchanged.
+The UI excludes the preview window at the release point before hiding it can expose another
+control. The worker checks native point hits and focused editor identity together, with bounded
+retries for up to 500 ms from release. Expired clicks skip hit testing. Stop capture checks editability without a mouse hit so Tab
+switches also work. A button click leaving an old editor focused cannot select that editor.
 
 macOS registers standard Edit-menu key equivalents against the responder chain for Cmd+A/C/X/V.
 Windows consumes ordinary Return/Escape character messages even when a repeat did not arm an
@@ -310,11 +315,17 @@ action, while composition and modified Return remain with the native editor.
 The destination owner captures a target before the preview requests focus, acknowledges stop
 capture before activation, and retains the chosen target on that same worker. macOS saves the
 running application, AX window and available focused AX element;
-Windows saves the top-level HWND, process/thread identity and focused HWND. Restoring a target
-does not bypass system foreground restrictions. Both backends wait on the worker for activation
-to settle, retrying validation at 10 ms intervals for up to 500 ms. Validation rechecks window and available control
-identity before history and again immediately before injection. Missing/closed targets and
-failed restoration preserve the candidate for copying. Browsers without exposed editor identity
+Windows saves the top-level HWND, process/thread identity and focused HWND. For verified
+editors it also holds a UI Automation element and its COM apartment on the worker.
+Windows allows an initial HWND-only target when the automation service is unavailable.
+After connecting, a failed identity or editability check rejects the capture. Missing geometry
+keeps the verified identity and allows the native caret fallback, including for clicks.
+Restoration respects foreground restrictions. Both backends wait for activation at 10 ms
+intervals for up to 500 ms. They recheck the saved editor identity and writability before
+history and again before injection. A changed or inaccessible verified editor prevents
+delivery, even within the same renderer HWND. An AX assignment with an uncertain outcome
+blocks full-text retries just like partial SendInput delivery. Explicit invalid-element
+and invalid-argument rejections allow reselection and retry. Browsers without exposed editor identity
 only provide window-level verification; the code does not claim DOM-level destination identity.
 macOS target operations preserve the canonical typed AX permission denial, and the shared permission
 policy recognizes both raw target errors and wrapped typer errors before requesting recovery guidance.

@@ -59,7 +59,7 @@ impl NativePreview {
             let target: serde_json::Value = serde_json::from_slice(&std::fs::read(&ready)?)?;
             // Keep COM interfaces and the HWND-bearing destination on this capture worker;
             // only plain geometry and numeric identity return to the window thread.
-            let (window, anchor) = thread::spawn(|| {
+            let (window, capture) = thread::spawn(|| -> Result<_> {
                 let window = unsafe { GetForegroundWindow() };
                 let thread = unsafe { GetWindowThreadProcessId(window, null_mut()) };
                 let mut info = GUITHREADINFO {
@@ -70,7 +70,10 @@ impl NativePreview {
                     unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 && info.hwndCaret.is_null(),
                     "UIA fixture unexpectedly supplied a native caret"
                 );
-                NativeTarget::capture().map(|target| (target.window as usize, target.anchor))
+                Ok((
+                    window as usize,
+                    NativeTarget::capture().map(|target| target.anchor),
+                ))
             })
             .join()
             .map_err(|_| anyhow!("Geometry capture worker panicked"))??;
@@ -80,11 +83,12 @@ impl NativePreview {
             );
             if matches!(phase, "read-only" | "button" | "combo" | "password") {
                 ensure!(
-                    anchor.is_none(),
-                    "Non-editable/password target supplied an anchor"
+                    capture.is_err(),
+                    "Non-editable/password control became a delivery target"
                 );
             } else {
-                let anchor = anchor.ok_or_else(|| anyhow!("UIA editor has no anchor ({phase})"))?;
+                let anchor =
+                    capture?.ok_or_else(|| anyhow!("UIA editor has no anchor ({phase})"))?;
                 let expected: [f64; 4] = serde_json::from_value(target["caret"].clone())?;
                 let input: [f64; 4] = serde_json::from_value(target["input"].clone())?;
                 let close = |expected: [f64; 4]| {
@@ -113,7 +117,13 @@ impl NativePreview {
         let work = position::work_area(anchor).ok_or_else(|| anyhow!("No target work area"))?;
         let destination = unsafe { GetForegroundWindow() };
         let mut preview = Self::new(Box::new(|_| {}));
-        preview.show_streaming(SessionId(1), "让", "Geometry fixture", Some(anchor), false)?;
+        preview.show_streaming(
+            crate::session::SessionId(1).into(),
+            "让",
+            "Geometry fixture",
+            Some(anchor),
+            false,
+        )?;
         let window = preview.state.window.get();
         let long = "中文 English 自动换行。\n".repeat(35);
         let mut previous: Option<[i32; 4]> = None;

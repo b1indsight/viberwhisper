@@ -105,6 +105,7 @@ pub fn run_preview_demo(smoke: bool, artifacts: Option<PathBuf>) -> Result<()> {
             let (commands, receiver) = mpsc::channel();
             if proxy
                 .send_event(DemoEvent::Update(PreviewUpdate::Ready {
+                    revision: Default::default(),
                     session_id: SessionId(1),
                     text: SAMPLE_TEXT.into(),
                     destination,
@@ -242,8 +243,13 @@ impl ApplicationHandler<DemoEvent> for Demo {
                 let display = if self.streaming {
                     self.preview.update_text(&text, false, None)
                 } else {
-                    self.preview
-                        .show_streaming(session_id, &text, &destination, anchor, true)
+                    self.preview.show_streaming(
+                        session_id.into(),
+                        &text,
+                        &destination,
+                        anchor,
+                        true,
+                    )
                 };
                 if let Err(error) = display.and_then(|_| {
                     if (self.smoke || self.artifacts.is_some()) && self.streaming {
@@ -270,6 +276,7 @@ impl ApplicationHandler<DemoEvent> for Demo {
                 let _ = applied.send(());
             }
             DemoEvent::Update(PreviewUpdate::Ready {
+                revision: _,
                 session_id,
                 text,
                 destination,
@@ -289,11 +296,21 @@ impl ApplicationHandler<DemoEvent> for Demo {
                     self.preview
                         .update_text(&text, can_confirm, warning.as_deref())
                 } else if can_confirm {
-                    self.preview
-                        .show(session_id, &text, &destination, anchor, warning.as_deref())
+                    self.preview.show(
+                        session_id.into(),
+                        &text,
+                        &destination,
+                        anchor,
+                        warning.as_deref(),
+                    )
                 } else {
-                    self.preview
-                        .show_streaming(session_id, &text, &destination, anchor, true)
+                    self.preview.show_streaming(
+                        session_id.into(),
+                        &text,
+                        &destination,
+                        anchor,
+                        true,
+                    )
                 };
                 if let Err(error) = display {
                     self.error = Some(error.to_string());
@@ -417,7 +434,10 @@ impl ApplicationHandler<DemoEvent> for Demo {
                             return;
                         }
                         println!("Preview confirmed: {text}");
-                        PreviewCommand::Confirm(text)
+                        PreviewCommand::Confirm {
+                            text,
+                            revision: event.revision,
+                        }
                     }
                     PreviewAction::Cancel if pending.begin_cancel(event.session_id) => {
                         PreviewCommand::Cancel

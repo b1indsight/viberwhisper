@@ -1,12 +1,13 @@
 use anyhow::Result;
 use tracing::info;
 
-pub trait TextTyper: Send + Sync {
+pub trait TextTyper<Focus>: Send + Sync {
     fn type_text(&self, text: &str) -> Result<()>;
 
     /// Checks a captured destination immediately before writing. Native backends
     /// override this to place validation after their focus-settling delay.
-    fn type_text_checked(&self, text: &str, validate: &dyn Fn() -> Result<()>) -> Result<()> {
+    /// The returned identity binds any subsequent lookup to the validated control.
+    fn type_text_checked(&self, text: &str, validate: &dyn Fn() -> Result<Focus>) -> Result<()> {
         validate()?;
         self.type_text(text)
     }
@@ -25,7 +26,7 @@ impl std::error::Error for PartialTextDelivery {}
 #[allow(dead_code)]
 pub struct MockTyper;
 
-impl TextTyper for MockTyper {
+impl<Focus> TextTyper<Focus> for MockTyper {
     fn type_text(&self, text: &str) -> Result<()> {
         info!(text = %text, "Typing text to current window");
         Ok(())
