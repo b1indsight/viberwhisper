@@ -69,7 +69,7 @@ impl NativePreview {
             panic!("Scrollbar input submitted or cancelled text")
         }));
         preview.show(
-            SessionId(902),
+            crate::session::SessionId(902).into(),
             "scrollbar fixture",
             "Scrollbar fixture",
             None,
@@ -318,7 +318,7 @@ fn exercise(
     for ready in [false, true] {
         if ready {
             preview.show(
-                SessionId(903),
+                crate::session::SessionId(903).into(),
                 "重新打开\n".repeat(40).as_str(),
                 "Reopened",
                 None,
@@ -326,7 +326,7 @@ fn exercise(
             )?;
         } else {
             preview.show_streaming(
-                SessionId(903),
+                crate::session::SessionId(903).into(),
                 "重新打开\n".repeat(40).as_str(),
                 "Reopened",
                 None,

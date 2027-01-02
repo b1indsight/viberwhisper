@@ -10,6 +10,7 @@ use objc2_core_foundation::{CFBoolean, CFRange, CFRetained, CFString, CFType};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::super::accessibility::{copy_attribute, native_error};
+use super::AccessibilityError;
 use crate::platform::preview::{PreviewRect, preview_origin};
 
 fn attribute(element: &AXUIElement, name: &'static str) -> Result<CFRetained<AXValue>> {
@@ -159,7 +160,10 @@ pub(super) fn capture_anchor(element: Option<&AXUIElement>) -> Option<PreviewRec
 /// A late click is eligible only on the retained focused editor, not on a stale focus
 /// behind a button, the Dock or our window. Writability is queried without setting any
 /// AX attribute; selection support alone would also accept read-only text controls.
-pub(super) fn capture_after_click(element: &AXUIElement, point: (f64, f64)) -> Result<PreviewRect> {
+pub(super) fn capture_after_click(
+    element: &AXUIElement,
+    point: (f64, f64),
+) -> Result<Option<PreviewRect>> {
     ensure!(
         [point.0, point.1]
             .into_iter()
@@ -167,8 +171,7 @@ pub(super) fn capture_after_click(element: &AXUIElement, point: (f64, f64)) -> R
         "点击坐标无效"
     );
     qualify_click(element, point)?;
-    let anchor =
-        capture_anchor(Some(element)).ok_or_else(|| anyhow!("点击的输入框没有可用位置"))?;
+    let anchor = capture_anchor(Some(element));
     // AX providers can process a focus or editability change while answering geometry.
     qualify_click(element, point)?;
     Ok(anchor)
@@ -190,19 +193,37 @@ fn settable(element: &AXUIElement, name: &'static str) -> Result<bool> {
     }
 }
 
-fn qualify_click(element: &AXUIElement, point: (f64, f64)) -> Result<()> {
+/// Require positive evidence before switching to an editor or reusing a verified one.
+pub(super) fn require_editable(element: &AXUIElement) -> Result<()> {
     require_input_role(element)?;
-    let enabled = copy_attribute(
+    let enabled = match copy_attribute(
         element,
         &CFString::from_static_str("AXEnabled"),
-        "clicked input enabled state",
-    )?
-    .downcast::<CFBoolean>()
-    .map_err(|_| anyhow!("输入框可用状态无效"))?;
+        "input enabled state",
+    ) {
+        Ok(value) => {
+            let enabled = value
+                .downcast::<CFBoolean>()
+                .map_err(|_| anyhow!("输入框可用状态无效"))?;
+            ensure!(enabled.value(), "输入框已停用");
+            true
+        }
+        // NSTextView can omit AXEnabled. Require writable selected text in
+        // that case, since a writable value alone need not be an active editor.
+        Err(AccessibilityError::Native { code, .. }) if code == AXError::AttributeUnsupported.0 => {
+            false
+        }
+        Err(error) => return Err(error.into()),
+    };
     ensure!(
-        enabled.value() && (settable(element, "AXSelectedText")? || settable(element, "AXValue")?),
-        "点击的输入框不可编辑"
+        settable(element, "AXSelectedText")? || (enabled && settable(element, "AXValue")?),
+        "输入框不可编辑"
     );
+    Ok(())
+}
+
+fn qualify_click(element: &AXUIElement, point: (f64, f64)) -> Result<()> {
+    require_editable(element)?;
     let system = unsafe { AXUIElement::new_system_wide() };
     let mut hit = null();
     // SAFETY: The recorded point uses AX/CoreGraphics top-left coordinates, and the

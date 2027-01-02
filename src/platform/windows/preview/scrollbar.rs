@@ -216,7 +216,7 @@ impl Scrollbar {
             ..Default::default()
         };
         // A hidden EDIT can retain geometry after its session has ended.
-        if state.session_id.get().is_some()
+        if state.displayed.get().is_some()
             && !state.style.get().high_contrast
             && unsafe { GetWindowLongPtrW(state.text.get(), GWL_STYLE) } & WS_VSCROLL as isize != 0
             && unsafe { GetScrollBarInfo(state.text.get(), OBJID_VSCROLL, &mut info) } != 0

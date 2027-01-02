@@ -7,6 +7,7 @@ use super::backend::{HotkeyFilter, PlatformBackend};
 use crate::input::hotkey::HotkeyPolicy;
 use crate::input::tray::TrayPolicy;
 use crate::input::typer::{MockTyper, TextTyper};
+use crate::platform::ValidatedFocus;
 
 pub(crate) struct FallbackBackend;
 pub(crate) struct FallbackHotkeys;
@@ -16,7 +17,7 @@ impl PlatformBackend for FallbackBackend {
     type Hotkeys = FallbackHotkeys;
     type Tray = FallbackTray;
 
-    fn text_typer_and_hotkey_filter() -> (Arc<dyn TextTyper>, HotkeyFilter) {
+    fn text_typer_and_hotkey_filter() -> (Arc<dyn TextTyper<ValidatedFocus>>, HotkeyFilter) {
         (Arc::new(MockTyper), Box::new(Some))
     }
 

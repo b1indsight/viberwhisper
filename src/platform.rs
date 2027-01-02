@@ -23,12 +23,14 @@ use windows::WindowsBackend as SelectedBackend;
 
 use backend::PlatformBackend;
 pub(crate) use preview::{
-    DeliveryTarget, NativePreview, NativeTarget, PreviewAction, PreviewEvent, PreviewRect,
+    DeliveryTarget, DestinationRevision, DisplayedDestination, NativePreview, NativeTarget,
+    PreviewAction, PreviewEvent, PreviewRect, ValidatedFocus,
 };
 pub(crate) use runtime::{PlatformAction, PlatformEvent};
 
 #[cfg(feature = "integration")]
-pub(crate) fn preview_typer() -> std::sync::Arc<dyn crate::input::typer::TextTyper> {
+pub(crate) fn preview_typer() -> std::sync::Arc<dyn crate::input::typer::TextTyper<ValidatedFocus>>
+{
     SelectedBackend::text_typer_and_hotkey_filter().0
 }
 

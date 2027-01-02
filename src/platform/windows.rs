@@ -13,6 +13,7 @@ use super::backend::{HotkeyFilter, PlatformBackend};
 use crate::input::hotkey::HotkeyPolicy;
 use crate::input::tray::TrayPolicy;
 use crate::input::typer::TextTyper;
+use crate::platform::ValidatedFocus;
 use tracing::info;
 
 mod clipboard;
@@ -94,7 +95,7 @@ impl PlatformBackend for WindowsBackend {
     type Hotkeys = WindowsHotkeys;
     type Tray = WindowsTray;
 
-    fn text_typer_and_hotkey_filter() -> (Arc<dyn TextTyper>, HotkeyFilter) {
+    fn text_typer_and_hotkey_filter() -> (Arc<dyn TextTyper<ValidatedFocus>>, HotkeyFilter) {
         (Arc::new(WindowsTyper), Box::new(Some))
     }
 
@@ -173,16 +174,18 @@ fn unicode_events(text: &str) -> Vec<(u16, bool)> {
         .collect()
 }
 
-impl TextTyper for WindowsTyper {
+impl TextTyper<ValidatedFocus> for WindowsTyper {
     fn type_text(&self, text: &str) -> Result<()> {
-        self.type_text_checked(text, &|| Ok(()))
+        self.type_text_checked(text, &|| Ok(Default::default()))
     }
 
-    fn type_text_checked(&self, text: &str, validate: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn type_text_checked(
+        &self,
+        text: &str,
+        validate: &dyn Fn() -> Result<ValidatedFocus>,
+    ) -> Result<()> {
         // Give the target window time to regain focus
         std::thread::sleep(std::time::Duration::from_millis(100));
-        validate()?;
-
         let events = unicode_events(text);
         if events.is_empty() {
             return Ok(());
@@ -193,6 +196,7 @@ impl TextTyper for WindowsTyper {
             .map(|(code_unit, key_up)| ffi::make_key_input(code_unit, key_up))
             .collect();
 
+        validate()?;
         let sent = unsafe {
             ffi::SendInput(
                 inputs.len() as u32,

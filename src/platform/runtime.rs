@@ -10,6 +10,7 @@ use crate::input::hotkey::{
 };
 use crate::input::tray::{TrayAction, TrayEvent, TrayManager};
 use crate::input::typer::TextTyper;
+use crate::platform::ValidatedFocus;
 
 type InputNotify = Arc<dyn Fn(InputEvent) + Send + Sync>;
 type TrayNotify = Arc<dyn Fn(TrayEvent) + Send + Sync>;
@@ -66,7 +67,7 @@ where
 {
     /// Main-thread tray controls; native events still pass through `handle_event`.
     pub(crate) tray: D::Tray,
-    typer: Arc<dyn TextTyper>,
+    typer: Arc<dyn TextTyper<ValidatedFocus>>,
     _backend: PhantomData<B>,
 }
 
@@ -170,7 +171,7 @@ where
         }
     }
 
-    pub(crate) fn text_typer(&self) -> Arc<dyn TextTyper> {
+    pub(crate) fn text_typer(&self) -> Arc<dyn TextTyper<ValidatedFocus>> {
         Arc::clone(&self.typer)
     }
 }
@@ -207,6 +208,7 @@ mod tests {
     use crate::input::hotkey::HotkeyPolicy;
     use crate::input::tray::TrayPolicy;
     use crate::input::typer::MockTyper;
+    use crate::platform::ValidatedFocus;
 
     struct FakeHotkeys;
 
@@ -230,8 +232,10 @@ mod tests {
         type Hotkeys = FakeHotkeys;
         type Tray = FakeTrayPolicy;
 
-        fn text_typer_and_hotkey_filter()
-        -> (Arc<dyn TextTyper>, super::super::backend::HotkeyFilter) {
+        fn text_typer_and_hotkey_filter() -> (
+            Arc<dyn TextTyper<ValidatedFocus>>,
+            super::super::backend::HotkeyFilter,
+        ) {
             (Arc::new(MockTyper), Box::new(Some))
         }
 

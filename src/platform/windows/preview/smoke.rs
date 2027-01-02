@@ -355,7 +355,13 @@ impl NativePreview {
         let mut preview = Self::new(Box::new(|_| {
             panic!("DPI change submitted or cancelled text")
         }));
-        preview.show_streaming(SessionId(901), "hello 😀", "DPI fixture", None, false)?;
+        preview.show_streaming(
+            crate::session::SessionId(901).into(),
+            "hello 😀",
+            "DPI fixture",
+            None,
+            false,
+        )?;
         let window = preview.state.window.get();
         ensure!(
             unsafe {
@@ -568,7 +574,13 @@ impl NativePreview {
         let mut preview = Self::new(Box::new(move |event| {
             notified.borrow_mut().push(event.action);
         }));
-        preview.show(SessionId(902), "短句", "Native editing fixture", None, None)?;
+        preview.show(
+            crate::session::SessionId(902).into(),
+            "短句",
+            "Native editing fixture",
+            None,
+            None,
+        )?;
         let pending = || -> Result<()> {
             ensure!(
                 events.borrow().is_empty(),
@@ -582,7 +594,7 @@ impl NativePreview {
             "Native editing fixture did not activate"
         );
         ensure!(
-            matches!(events.borrow().as_slice(), [PreviewAction::Confirm(text)] if text == edited),
+            matches!(events.borrow().as_slice(), [PreviewAction::Confirm {text, ..}] if text == edited),
             "Enter did not confirm the edited text exactly once"
         );
         events.borrow_mut().clear();
@@ -902,6 +914,7 @@ impl NativePreview {
         };
         let window = self.state.window.get();
         let editor = self.state.text.get();
+        let displayed = self.state.displayed.get().unwrap();
         let saved_anchor = self.state.anchor.get();
         let saved_text = self.state.normalized_text()?;
         let saved_title = read(window);
@@ -944,7 +957,12 @@ impl NativePreview {
                 let focus = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
                 let anchor = PreviewRect::new(work.x + 51.0, work.y + 93.0, 1.0, 18.0).unwrap();
                 let warning = ready.then_some("识别提醒");
-                self.relocate("Late input target", anchor, warning)?;
+                // A verified editor can provide no bounds. Subsequent switches
+                // must still relocate the same live editor with its undo stack.
+                let mut other = displayed;
+                other.revision.0 += 1;
+                self.relocate(other, "Unpositioned editor", None, warning)?;
+                self.relocate(displayed, "Late input target", Some(anchor), warning)?;
                 let mut start = 0u32;
                 let mut end = 0u32;
                 unsafe {

@@ -1,5 +1,6 @@
 use std::ptr::NonNull;
 
+use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::{CFRetained, CFString, CFType};
 
@@ -10,7 +11,9 @@ const SELECTED_TEXT_ATTRIBUTE: &str = "AXSelectedText";
 const SUBROLE_ATTRIBUTE: &str = "AXSubrole";
 const SECURE_TEXT_FIELD_SUBROLE: &str = "AXSecureTextField";
 
-pub(super) struct NativeAccessibility;
+pub(super) struct NativeAccessibility<'a> {
+    pub(super) expected: Option<&'a AXUIElement>,
+}
 
 pub(super) fn native_error(operation: &'static str, error: AXError) -> AccessibilityError {
     if error == AXError::APIDisabled {
@@ -62,7 +65,36 @@ fn focused_element() -> Result<CFRetained<AXUIElement>, AccessibilityError> {
     // SAFETY: Creating the system-wide AX object has no caller-side preconditions.
     let system = unsafe { AXUIElement::new_system_wide() };
     let focused_attribute = CFString::from_static_str(FOCUSED_UI_ELEMENT_ATTRIBUTE);
-    match copy_attribute(&system, &focused_attribute, "focused element lookup") {
+    // Some AppKit editors answer the application query while the system-wide
+    // focus broker returns CannotComplete. Never retry against a different app.
+    let frontmost = || {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+    };
+    let before = frontmost();
+    let mut result = copy_attribute(&system, &focused_attribute, "focused element lookup");
+    if let Err(AccessibilityError::Native { code, .. }) = &result
+        && *code == AXError::CannotComplete.0
+        && let Some(pid) = before
+    {
+        // SAFETY: NSWorkspace supplied the PID for this lookup.
+        let application = unsafe { AXUIElement::new_application(pid) };
+        // A failed retry must not turn the original messaging failure into
+        // NoFocusedElement, which would permit blind Chromium paste.
+        result = Ok(copy_attribute(
+            &application,
+            &focused_attribute,
+            "application focus lookup",
+        )?);
+    }
+    if frontmost() != before {
+        return Err(native_error(
+            "application changed during focus lookup",
+            AXError::CannotComplete,
+        ));
+    }
+    match result {
         Ok(value) => {
             value
                 .downcast::<AXUIElement>()
@@ -114,13 +146,34 @@ pub(super) fn validated_focused_element() -> Result<CFRetained<AXUIElement>, Acc
     Ok(focused)
 }
 
-impl AccessibilityWriter for NativeAccessibility {
+impl NativeAccessibility<'_> {
+    fn checked_focus(
+        &self,
+        focused: Result<CFRetained<AXUIElement>, AccessibilityError>,
+    ) -> Result<CFRetained<AXUIElement>, AccessibilityError> {
+        if let Some(expected) = self.expected {
+            match &focused {
+                Ok(actual) if **actual != *expected => {
+                    return Err(AccessibilityError::FocusChanged);
+                }
+                // Chromium may only paste without AX focus if we never had an editor.
+                Err(AccessibilityError::NoFocusedElement) => {
+                    return Err(AccessibilityError::FocusChanged);
+                }
+                _ => {}
+            }
+        }
+        focused
+    }
+}
+
+impl AccessibilityWriter for NativeAccessibility<'_> {
     fn validate_paste_destination(&self) -> Result<(), AccessibilityError> {
-        validated_focused_element().map(drop)
+        self.checked_focus(validated_focused_element()).map(drop)
     }
 
     fn insert_selected_text(&self, text: &str) -> Result<AccessibilityInsert, AccessibilityError> {
-        let focused = validated_focused_element()?;
+        let focused = self.checked_focus(validated_focused_element())?;
 
         let selected_text_attribute = CFString::from_static_str(SELECTED_TEXT_ATTRIBUTE);
         let mut settable = 0;
@@ -146,15 +199,55 @@ impl AccessibilityWriter for NativeAccessibility {
         // SAFETY: `CFString` is a supported AX attribute value type and both references remain
         // valid for the duration of the synchronous call.
         let error = unsafe { focused.set_attribute_value(&selected_text_attribute, &text) };
-        if is_unsupported(error) {
-            return Ok(AccessibilityInsert::Unsupported(
-                "selected-text assignment is unsupported",
+        assignment_result(error)
+    }
+}
+
+fn assignment_result(error: AXError) -> Result<AccessibilityInsert, AccessibilityError> {
+    match error {
+        AXError::Success => Ok(AccessibilityInsert::Inserted),
+        error if is_unsupported(error) => Ok(AccessibilityInsert::Unsupported(
+            "selected-text assignment is unsupported",
+        )),
+        AXError::APIDisabled | AXError::InvalidUIElement | AXError::IllegalArgument => {
+            Err(native_error("selected-text assignment", error))
+        }
+        // A provider may time out after applying the edit. A retry could duplicate it.
+        _ => Err(AccessibilityError::UncertainAssignment(error.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_rejects_changed_or_missing_saved_focus() {
+        // SAFETY: Creating AX handles does not query the application or change focus.
+        let expected = unsafe { AXUIElement::new_application(std::process::id() as i32) };
+        let other = unsafe { AXUIElement::new_system_wide() };
+        let writer = NativeAccessibility {
+            expected: Some(&expected),
+        };
+        assert!(writer.checked_focus(Ok(expected.clone())).is_ok());
+        for current in [Ok(other), Err(AccessibilityError::NoFocusedElement)] {
+            assert!(matches!(
+                writer.checked_focus(current),
+                Err(AccessibilityError::FocusChanged)
             ));
         }
-        if error != AXError::Success {
-            return Err(native_error("selected-text assignment", error));
-        }
+    }
 
-        Ok(AccessibilityInsert::Inserted)
+    #[test]
+    fn rejected_assignment_allows_retry_but_timeout_is_uncertain() {
+        for error in [AXError::InvalidUIElement, AXError::IllegalArgument] {
+            assert!(
+                matches!(assignment_result(error), Err(AccessibilityError::Native { code, .. }) if code == error.0)
+            );
+        }
+        assert!(matches!(
+            assignment_result(AXError::CannotComplete),
+            Err(AccessibilityError::UncertainAssignment(_))
+        ));
     }
 }

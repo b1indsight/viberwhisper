@@ -81,14 +81,26 @@ fn caret_bounds(window: HWND, bounds: RECT) -> Option<PreviewRect> {
     })
 }
 
-pub(super) fn capture_anchor(thread: u32, focus: HWND) -> Option<PreviewRect> {
-    let anchor = match automation::capture_anchor(focus, None) {
-        Ok(anchor) => anchor,
-        Err(error) => {
-            tracing::debug!(%error, "UIA preview anchor unavailable");
-            None
-        }
+/// A verified UIA identity cannot degrade to native-only validation.
+pub(super) enum Input {
+    Editor(automation::Editor),
+    Native,
+}
+
+/// Only initial capture may use the native fallback without a verified UIA identity.
+pub(super) fn capture(thread: u32, focus: HWND) -> Result<(Input, Option<PreviewRect>)> {
+    let (input, anchor) = match automation::capture(focus, None)? {
+        Some((editor, anchor)) => (Input::Editor(editor), anchor),
+        None => (Input::Native, None),
     };
+    Ok((input, capture_anchor(thread, focus, anchor)))
+}
+
+fn capture_anchor(
+    thread: u32,
+    focus: HWND,
+    anchor: Option<automation::Anchor>,
+) -> Option<PreviewRect> {
     // Query fresh native geometry after potentially slow provider calls.
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -140,7 +152,7 @@ pub(super) fn capture_after_click(
     thread: u32,
     focus: HWND,
     point: (f64, f64),
-) -> Result<PreviewRect> {
+) -> Result<(Input, Option<PreviewRect>)> {
     ensure!(
         [point.0, point.1].into_iter().all(|value| {
             value.is_finite() && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX)
@@ -157,16 +169,16 @@ pub(super) fn capture_after_click(
         !window.is_null() && clicked_window() == window,
         "Click is outside the focused input window"
     );
-    let anchor = automation::capture_anchor(focus, Some((point.x, point.y)))?
-        .ok_or_else(|| anyhow!("Clicked input has no usable preview position"))?;
+    let (editor, anchor) = automation::capture(focus, Some((point.x, point.y)))?
+        .ok_or_else(|| anyhow!("Clicked input is not editable"))?;
+    let anchor = capture_anchor(thread, focus, anchor);
     ensure!(
         clicked_window() == window
             && unsafe { GetForegroundWindow() } == window
             && super::thread_focus(thread)? == focus,
         "Clicked input changed while capturing its position"
     );
-    // A native HWND alone cannot qualify the clicked editor.
-    Ok(anchor.with_native_fallback(|| None))
+    Ok((Input::Editor(editor), anchor))
 }
 
 pub(super) fn work_area(anchor: PreviewRect) -> Option<PreviewRect> {
