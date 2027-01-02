@@ -299,13 +299,15 @@ AppKit placement converts using the primary screen's height. Resizing reuses the
 On macOS, a manual/system move detaches that anchor and preserves the chosen top/center position.
 Native target objects stay on the worker; only checked numeric rectangles enter UI events.
 Both recognition modes accept input changes during recording and after stop. The latest
-verified input replaces the previous target together with its optional anchor. A new editor
-without geometry centers the bubble. If the same editor loses its coordinates during the stop
-check, its previous anchor stays valid. Relocation preserves native editing state and focus.
+verified input replaces the previous target together with its optional anchor. Every verified
+click without geometry centers the bubble, even in the same editor. Only automatic stop
+capture may retain the same editor's previous anchor when coordinates are unavailable.
+Relocation preserves native editing state and focus.
 
 The UI excludes the preview window at the release point before hiding it can expose another
 control. The worker checks native point hits and focused editor identity together, with bounded
-retries for up to 500 ms from release. Expired clicks skip hit testing. Stop capture checks editability without a mouse hit so Tab
+retries for up to 500 ms from release. The worker checks the deadline before each hit test
+and discards late results. Stop capture checks editability without a mouse hit so Tab
 switches also work. A button click leaving an old editor focused cannot select that editor.
 
 macOS registers standard Edit-menu key equivalents against the responder chain for Cmd+A/C/X/V.

@@ -594,7 +594,7 @@ impl NativePreview {
             "Native editing fixture did not activate"
         );
         ensure!(
-            matches!(events.borrow().as_slice(), [PreviewAction::Confirm(text)] if text == edited),
+            matches!(events.borrow().as_slice(), [PreviewAction::Confirm {text, ..}] if text == edited),
             "Enter did not confirm the edited text exactly once"
         );
         events.borrow_mut().clear();

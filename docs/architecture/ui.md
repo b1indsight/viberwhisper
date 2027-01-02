@@ -46,9 +46,10 @@ The existing preview relocates without activation or replacement of edits, selec
 undo or recognition warnings. Only the first stop acknowledgement activates a visible stream.
 
 Each selection has a session-local revision. The native key-release callback captures the
-displayed revision with the edited text before queueing confirmation. If native capture overtook
-the display, the worker republishes the destination
-and requests another confirmation before saving or typing. Otherwise it restores and validates
+release time, displayed revision and edited text before queueing confirmation. If native capture
+overtook the display, the worker republishes the destination and requests another confirmation.
+A failed click preserves the revision. If Enter was released while that click was pending,
+the worker asks for confirmation again before saving or typing. Otherwise it restores and validates
 the saved target, saves each confirmed revision once, then rechecks focus after the platform
 delay. The UI ignores clicks while confirmation is in progress. After an unsent failure only
 new clicks are eligible. Partial or uncertain delivery blocks retries. Error-only previews

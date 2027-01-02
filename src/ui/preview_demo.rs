@@ -427,7 +427,9 @@ impl ApplicationHandler<DemoEvent> for Demo {
                     return;
                 };
                 let command = match event.action {
-                    PreviewAction::Confirm(text) if pending.begin(event.session_id) => {
+                    PreviewAction::Confirm { text, released_at }
+                        if pending.begin(event.session_id) =>
+                    {
                         if self.smoke && text != SMOKE_TEXT {
                             self.error = Some(format!("Preview returned unedited text: {text}"));
                             event_loop.exit();
@@ -435,6 +437,7 @@ impl ApplicationHandler<DemoEvent> for Demo {
                         }
                         println!("Preview confirmed: {text}");
                         PreviewCommand::Confirm {
+                            released_at,
                             text,
                             revision: event.revision,
                         }

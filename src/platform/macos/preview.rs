@@ -504,9 +504,10 @@ impl PreviewWindow {
 
     fn notify_key(&self, key: PreviewKey) {
         let action = match key {
-            PreviewKey::Confirm if self.ivars().retry_allowed.get() => {
-                PreviewAction::Confirm(self.ivars().text.string().to_string())
-            }
+            PreviewKey::Confirm if self.ivars().retry_allowed.get() => PreviewAction::Confirm {
+                released_at: std::time::Instant::now(),
+                text: self.ivars().text.string().to_string(),
+            },
             PreviewKey::Confirm => return,
             PreviewKey::Cancel => PreviewAction::Cancel,
         };

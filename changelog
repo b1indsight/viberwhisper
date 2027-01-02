@@ -1,3 +1,4 @@
+2027-01-02: Ignore expired clicks, refresh bubble placement on reselection and require confirmation after an unresolved switch
 2027-01-02: Follow verified input switches during recording and after stop, keep preview edits, and allow choosing another input after an unsent failure
 2026-12-20: Save submitted recognition audio, preview and first confirmed text locally in diagnostic desktop builds only
 2026-11-14: Pin the evaluated D Realtime prompt components: present seven examples as independent fields, derive context from the current transcript, and extract proper-name occurrences with the existing eight-item limit; preserve input order, short-segment policy and completion validation, and retain the documented quality gaps below the 80% target

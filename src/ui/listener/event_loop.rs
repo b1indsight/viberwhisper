@@ -579,13 +579,14 @@ impl ListenerApplication {
         };
         // Queued callbacks cannot undo or race an already confirmed transaction.
         match event.action {
-            PreviewAction::Confirm(text)
+            PreviewAction::Confirm { text, released_at }
                 if task.session_id == event.session_id && pending.begin(event.session_id) =>
             {
                 self.preview.hide();
                 if pending
                     .commands
                     .send(PreviewCommand::Confirm {
+                        released_at,
                         text,
                         revision: event.revision,
                     })
@@ -1462,6 +1463,7 @@ mod tests {
                                 gate.cancel();
                                 commands
                                     .send(PreviewCommand::Confirm {
+                                        released_at: Instant::now(),
                                         text: "stale".into(),
                                         revision: DestinationRevision::default(),
                                     })

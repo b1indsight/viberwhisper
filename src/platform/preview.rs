@@ -53,7 +53,7 @@ impl DisplayedDestination {
 
 #[derive(Debug, Clone)]
 pub(crate) enum PreviewAction {
-    Confirm(String),
+    Confirm { released_at: Instant, text: String },
     Cancel,
 }
 
@@ -148,7 +148,19 @@ pub(super) fn wait_for_click(
     occurred_at: Instant,
     validate: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    retry_activation(validate, || occurred_at.elapsed(), std::thread::sleep)
+    retry_click(validate, || occurred_at.elapsed(), std::thread::sleep)
+}
+
+fn retry_click(
+    validate: impl FnMut() -> Result<()>,
+    mut elapsed: impl FnMut() -> Duration,
+    pause: impl FnMut(Duration),
+) -> Result<()> {
+    retry_activation(validate, &mut elapsed, pause)?;
+    // A slow provider can resolve a stale point against a newly focused editor.
+    // Restoration has a saved identity and can accept a late successful check.
+    anyhow::ensure!(elapsed() < ACTIVATION_LIMIT, "Input event expired");
+    Ok(())
 }
 
 /// Native activation may finish on another input queue. Retry validation on the
@@ -163,14 +175,19 @@ fn retry_activation(
     mut elapsed: impl FnMut() -> Duration,
     mut pause: impl FnMut(Duration),
 ) -> Result<()> {
-    anyhow::ensure!(elapsed() < ACTIVATION_LIMIT, "Input event expired");
-    loop {
-        let result = validate();
-        if result.is_ok() || elapsed() >= ACTIVATION_LIMIT {
-            return result;
+    let mut last_error = None;
+    // Check again after every sleep, including an overshoot of the last interval.
+    while elapsed() < ACTIVATION_LIMIT {
+        match validate() {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
         }
-        pause(Duration::from_millis(10).min(ACTIVATION_LIMIT.saturating_sub(elapsed())));
+        let remaining = ACTIVATION_LIMIT.saturating_sub(elapsed());
+        if !remaining.is_zero() {
+            pause(Duration::from_millis(10).min(remaining));
+        }
     }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Input event expired")))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -303,9 +320,9 @@ mod tests {
         let elapsed = std::cell::Cell::new(Duration::from_millis(497));
         for _ in 0..8 {
             assert!(
-                retry_activation(
+                retry_click(
                     || {
-                        assert!(elapsed.get() <= ACTIVATION_LIMIT);
+                        assert!(elapsed.get() < ACTIVATION_LIMIT);
                         anyhow::bail!("no editor")
                     },
                     || elapsed.get(),
@@ -316,13 +333,33 @@ mod tests {
         }
         assert_eq!(elapsed.get(), ACTIVATION_LIMIT);
         assert!(
-            retry_activation(
+            retry_click(
                 || panic!("expired click was retried"),
                 || elapsed.get(),
                 |_| unreachable!()
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn click_probe_cannot_succeed_after_deadline() {
+        // Both an oversleep and a slow native lookup can expose an editor
+        // that gained focus long after the original mouse release.
+        for slow_lookup in [true, false] {
+            let elapsed = std::cell::Cell::new(Duration::from_millis(499));
+            let result = retry_click(
+                || {
+                    assert!(elapsed.get() < ACTIVATION_LIMIT);
+                    anyhow::ensure!(slow_lookup, "missed click");
+                    elapsed.set(Duration::from_millis(505));
+                    Ok(())
+                },
+                || elapsed.get(),
+                |_| elapsed.set(Duration::from_millis(505)),
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[test]

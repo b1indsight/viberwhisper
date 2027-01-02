@@ -757,6 +757,7 @@ impl WindowState {
             if let Some(action) = action {
                 match action {
                     PreviewKey::Confirm if self.retry_allowed.get() => {
+                        let released_at = std::time::Instant::now();
                         let length = unsafe { GetWindowTextLengthW(self.text.get()) };
                         let mut text = vec![0u16; length as usize + 1];
                         let count = unsafe {
@@ -769,10 +770,11 @@ impl WindowState {
                                 tracing::error!(%error, "Could not display preview error");
                             }
                         } else {
-                            self.notify(PreviewAction::Confirm(
-                                String::from_utf16_lossy(&text[..count as usize])
+                            self.notify(PreviewAction::Confirm {
+                                released_at,
+                                text: String::from_utf16_lossy(&text[..count as usize])
                                     .replace("\r\n", "\n"),
-                            ));
+                            });
                         }
                     }
                     PreviewKey::Cancel => self.notify(PreviewAction::Cancel),

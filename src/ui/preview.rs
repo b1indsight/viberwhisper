@@ -50,6 +50,7 @@ pub(super) enum PreviewCommand {
     SelectAt((f64, f64), Instant),
     Transcribed(Option<PreviewTranscription>),
     Confirm {
+        released_at: Instant,
         text: String,
         revision: DestinationRevision,
     },
@@ -333,6 +334,7 @@ struct PreviewSession<'a, T: DeliveryTarget> {
     transcription: Option<PreviewTranscription>,
     saved: Option<String>,
     revision: DestinationRevision,
+    last_rejected_click: Option<Instant>,
     retry_allowed: bool,
     delivered: bool,
 }
@@ -354,6 +356,7 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
             transcription: None,
             saved: None,
             revision: DestinationRevision::default(),
+            last_rejected_click: None,
             retry_allowed: true,
             delivered: false,
         }
@@ -387,18 +390,23 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
         let candidate = match candidate {
             Ok(target) => target,
             Err(error) => {
+                if matches!(stage, CaptureStage::Click(..)) {
+                    self.last_rejected_click = Some(Instant::now());
+                }
                 debug!(%error, "No verified replacement input");
                 return false;
             }
         };
-        if let Ok(previous) = &self.target
+        // Only automatic stop capture may reuse a previous position. A click
+        // always refreshes the bubble, even if the editor lost its geometry.
+        if matches!(stage, CaptureStage::Stop)
+            && let Ok(previous) = &self.target
             && candidate.same_input(previous)
-            && (candidate.preview_anchor().is_none()
-                || (matches!(stage, CaptureStage::Stop)
-                    && candidate.preview_anchor() == self.anchor()))
+            && (candidate.preview_anchor().is_none() || candidate.preview_anchor() == self.anchor())
         {
             return false;
         }
+        self.last_rejected_click = None;
         self.target = Ok(candidate);
         self.revision.0 += 1;
         true
@@ -479,19 +487,35 @@ impl<'a, T: DeliveryTarget> PreviewSession<'a, T> {
             PreviewCommand::Confirm { .. } if !self.can_confirm() || !self.retry_allowed => {
                 Continue(())
             }
-            PreviewCommand::Confirm { text, revision } => {
+            PreviewCommand::Confirm {
+                text,
+                revision,
+                released_at,
+            } => {
                 if text.trim().is_empty() {
                     return Break(());
                 }
-                // A click can still be undergoing native hit testing when Enter is released.
-                if revision != self.revision {
-                    if !self.publish_destination(true, notify)
-                        || !notify(PreviewUpdate::DeliveryFailed {
-                            session_id: self.session_id,
-                            error: "输入目标已更新，请核对气泡位置后再次确认。".into(),
-                            retry_allowed: true,
-                        })
-                    {
+                // A rejected click keeps the old revision. Enter released before
+                // the rejection must not silently deliver to that previous field.
+                let warning = if revision != self.revision {
+                    if !self.publish_destination(true, notify) {
+                        return Break(());
+                    }
+                    Some("输入目标已更新，请核对气泡位置后再次确认。")
+                } else if self
+                    .last_rejected_click
+                    .is_some_and(|finished| released_at <= finished)
+                {
+                    Some("未能识别刚点击的输入框。请重新选框，或核对当前目标后再次确认。")
+                } else {
+                    None
+                };
+                if let Some(warning) = warning {
+                    if !notify(PreviewUpdate::DeliveryFailed {
+                        session_id: self.session_id,
+                        error: warning.into(),
+                        retry_allowed: true,
+                    }) {
                         return Break(());
                     }
                     return Continue(());
@@ -609,6 +633,7 @@ mod tests {
 
     fn confirm_initial(text: &str) -> PreviewCommand {
         PreviewCommand::Confirm {
+            released_at: Instant::now(),
             text: text.into(),
             revision: DestinationRevision::default(),
         }
@@ -701,6 +726,7 @@ mod tests {
                             }
                             CaptureStage::Click((1.0, 2.0), _) => ("C", Some(Some(c))),
                             CaptureStage::Click((3.0, 4.0), _) => ("D", Some(Some(b))),
+                            CaptureStage::Click((5.0, 6.0), _) => ("D", Some(None)),
                             CaptureStage::Click(..) => bail!("not an input click"),
                         };
                         Ok(Positioned {
@@ -820,12 +846,16 @@ mod tests {
                 };
                 queue_clicks();
                 let selected = receive_selection();
-                let release = displayed.event(PreviewAction::Confirm("unseen".into()));
-                let PreviewAction::Confirm(text) = release.action else {
+                let release = displayed.event(PreviewAction::Confirm {
+                    released_at: Instant::now(),
+                    text: "unseen".into(),
+                });
+                let PreviewAction::Confirm { text, released_at } = release.action else {
                     panic!()
                 };
                 commands
                     .send(PreviewCommand::Confirm {
+                        released_at,
                         text,
                         revision: release.revision,
                     })
@@ -844,10 +874,30 @@ mod tests {
                 assert!(history.load_recent().unwrap().is_empty());
                 selected
             };
+            // The same editor was scrolled and no longer exposes geometry.
+            // A fresh click must clear the old position and any retry error.
+            commands
+                .send(PreviewCommand::SelectAt((5.0, 6.0), Instant::now()))
+                .unwrap();
+            let PreviewUpdate::Destination {
+                destination,
+                anchor,
+                warning,
+                revision: reselected,
+                ..
+            } = next()
+            else {
+                panic!("reselection must refresh the bubble");
+            };
+            assert_eq!(destination, "D");
+            assert_eq!(anchor, None);
+            assert_eq!(warning.as_deref(), Some("recognition warning"));
+            assert_ne!(reselected, revision);
             commands
                 .send(PreviewCommand::Confirm {
+                    released_at: Instant::now(),
                     text: "edited final 🎙️".into(),
-                    revision,
+                    revision: reselected,
                 })
                 .unwrap();
             assert!(matches!(next(), PreviewUpdate::HistorySaved(_)));
@@ -858,6 +908,54 @@ mod tests {
             );
             assert_eq!(history.load_recent().unwrap(), ["edited final 🎙️"]);
         }
+    }
+
+    #[test]
+    fn confirmation_during_failed_click_requires_another_release() {
+        let directory = tempdir().unwrap();
+        let history = HistoryStore::at(directory.path().join("history.jsonl"), 4096);
+        let (commands, receiver) = mpsc::channel();
+        commands.send(PreviewCommand::Stop).unwrap();
+        commands
+            .send(PreviewCommand::Transcribed(Some(
+                ("draft".into(), None).into(),
+            )))
+            .unwrap();
+        let warned = Cell::new(false);
+        run_preview_session(
+            SessionId(32),
+            &crate::input::typer::MockTyper,
+            Some(&history),
+            &FinalizationGate::new(),
+            (commands.clone(), receiver),
+            |stage| match stage {
+                CaptureStage::Start => Ok(Target(Cell::new(true))),
+                CaptureStage::Stop => bail!("no replacement"),
+                CaptureStage::Click(..) => bail!("preview already regained focus"),
+            },
+            &|event| {
+                match event {
+                    PreviewUpdate::Ready { .. } => {
+                        // Field B lost focus before the worker sampled it. Enter
+                        // was already released while that click was pending.
+                        commands
+                            .send(PreviewCommand::SelectAt((1.0, 2.0), Instant::now()))
+                            .unwrap();
+                        commands.send(confirm_initial("unseen")).unwrap();
+                    }
+                    PreviewUpdate::DeliveryFailed { retry_allowed, .. } => {
+                        assert!(retry_allowed && !warned.replace(true));
+                        assert!(history.load_recent().unwrap().is_empty());
+                        commands.send(confirm_initial("confirmed")).unwrap();
+                        commands.send(PreviewCommand::Cancel).unwrap();
+                    }
+                    _ => {}
+                }
+                true
+            },
+        );
+        assert!(warned.get());
+        assert_eq!(history.load_recent().unwrap(), ["confirmed"]);
     }
 
     #[test]
@@ -942,6 +1040,7 @@ mod tests {
             ) {
                 commands
                     .send(PreviewCommand::Confirm {
+                        released_at: Instant::now(),
                         text: "first confirmation".into(),
                         revision: DestinationRevision(1),
                     })
@@ -952,6 +1051,7 @@ mod tests {
                 .unwrap();
             commands
                 .send(PreviewCommand::Confirm {
+                    released_at: Instant::now(),
                     text: "retry".into(),
                     revision: DestinationRevision(2),
                 })
